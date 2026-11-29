@@ -1,0 +1,1066 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Flying Saucer Simulator - Subsonic Servo</title>
+    <style>
+        html, body {
+            background-color: #050505;
+            color: #d0d0d0;
+            font-family: monospace;
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        h2 { font-size: 14px; margin: 5px 0; color: #00ffd0; text-align: center; }
+        .canvas-container {
+            position: relative;
+            flex: 1;
+            width: 100%;
+            min-height: 0;
+            background: #000;
+        }
+        canvas {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+            touch-action: none;
+        }
+        .controls {
+            width: 100%;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 10px;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 40vh;
+            overflow-y: auto;
+            background: #111;
+            border-top: 1px solid #262626;
+        }
+        details {
+            background: #151515;
+            border: 1px solid #333;
+            border-radius: 6px;
+            padding: 8px;
+        }
+        summary {
+            font-weight: bold;
+            cursor: pointer;
+            outline: none;
+            color: #d0d0d0;
+            font-size: 13px;
+        }
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            margin-top: 8px;
+        }
+        label { font-size: 11px; display: flex; justify-content: space-between; align-items: center;}
+        span { color: #00ffd0; font-weight: bold; font-size: 12px;}
+        input[type=range] { width: 100%; cursor: pointer; height: 20px; margin: 0; }
+        input[type=checkbox] { width: 18px; height: 18px; accent-color: #00ffd0; }
+        input[type=range]:disabled { opacity: 0.45; }
+        .telemetry {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: transparent;
+            padding: 8px;
+            border-radius: 5px;
+            font-size: 11px;
+            pointer-events: none;
+            color: #00ffd0;
+            line-height: 1.5;
+            text-shadow: 0 0 5px rgba(0, 255, 208, 0.4);
+        }
+        #crashScreen {
+            display: none;
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(255, 0, 0, 0.3);
+            color: white;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            font-size: 24px;
+            font-weight: bold;
+            text-align: center;
+            z-index: 10;
+        }
+        #crashScreen span { font-size: 14px; margin-top: 10px; color: #ccc;}
+        @media (min-width: 768px) {
+            .controls {
+                flex-direction: row;
+                max-width: 100%;
+                justify-content: center;
+                align-items: flex-start;
+                gap: 20px;
+                padding: 15px 30px;
+            }
+            .controls details {
+                flex: 1;
+                max-width: 400px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="canvas-container">
+        <canvas id="simCanvas"></canvas>
+        <div id="telemetry" class="telemetry">TELEMETRY...</div>
+        <div id="crashScreen" onclick="location.reload()">CRITICAL IMPACT<br><span>TAP TO RESTART</span></div>
+    </div>
+
+    <div class="controls">
+        <details open>
+            <summary>Flight Control</summary>
+            <div class="control-group">
+                <label>Pitch: <span id="valAttack">0.00</span></label>
+                <label style="justify-content:flex-start; gap:8px;">
+                    <input type="checkbox" id="autoDamping">
+                    AUTO DAMPING <span id="valAuto">OFF</span>
+                </label>
+                <input type="range" id="attackAngle" min="-1.0" max="1.0" value="0.0" step="0.1">
+                
+                <label>Thrust Vector: <span id="valSlide">0°</span></label>
+                <input type="range" id="slideAngle" min="-180" max="180" value="0" step="10">
+                
+                <label>Amplitude: <span id="valAmp">25.0 cm</span></label>
+                <input type="range" id="amplitude" min="0.0" max="100.0" value="25.0" step="0.5">
+                
+                <label>Frequency: <span id="valFreq">5.0 Hz</span></label>
+                <input type="range" id="baseFreq" min="0.0" max="20.0" value="5.0" step="0.1">
+            </div>
+        </details>
+        <details>
+            <summary>Advanced Physics</summary>
+            <div class="control-group">
+                <label>Feedback Dampening: <span id="valFeedback">0.50</span></label>
+                <input type="range" id="feedbackCoef" min="0.0" max="1.0" value="0.50" step="0.05">
+
+                <label>Asymmetry: <span id="valAsym">10.00</span></label>
+                <input type="range" id="asymmetry" min="0.0" max="10.0" value="10.0" step="0.05">
+              
+                <label>Mass: <span id="valMass">80 kg</span></label>
+                <input type="range" id="mass" min="5" max="2000" value="1000" step="5">
+              
+                <label>Buoyancy: <span id="valBuoyancy">0.00</span></label>
+                <input type="range" id="buoyancy" min="-1.0" max="2.0" value="-1.0" step="0.005">
+            </div>
+        </details>
+    </div>
+
+<script>
+    const canvas = document.getElementById('simCanvas');
+    const ctx = canvas.getContext('2d');
+    const cfdCanvas = document.createElement('canvas');
+    const cfdCtx = cfdCanvas.getContext('2d');
+
+    const N = 120;
+    const gridScale = 4;
+
+    const SEMI_MAJOR_VIS = 16.0 * 2.2 * 2.0;
+    const SEMI_MINOR_VIS = 16.0 * 0.6 * 1.5;
+    const RESONATOR_DIAMETER_M = 10.0;
+    const SCALE_TO_METERS = RESONATOR_DIAMETER_M / (SEMI_MAJOR_VIS * 2);
+    const CELL_SIZE_M = gridScale * SCALE_TO_METERS;
+    const PHYS_SEMI_MAJOR_M = SEMI_MAJOR_VIS * SCALE_TO_METERS;
+    const PHYS_SEMI_MINOR_M = SEMI_MINOR_VIS * SCALE_TO_METERS;
+
+    let p1 = new Float32Array(N * N);
+    let p2 = new Float32Array(N * N);
+
+    const PHYSICS_DT = 1.0 / 240.0;
+    const MAX_SUBSTEPS = 8;
+
+    const RESONATOR_RADIUS_M   = 5.0;
+    const RESONATOR_AREA_M2    = Math.PI * RESONATOR_RADIUS_M * RESONATOR_RADIUS_M;
+
+    const L_COLLAPSE_M   = 0.06;
+    const DYNAMIC_VISCOSITY = 1.81e-5;
+
+    const DELTA_P_REF_PA = 6.0;
+    const EFFECTIVE_DEPTH_M = 1.2;
+    const DISPLACED_VOLUME_M3 = RESONATOR_AREA_M2 * EFFECTIVE_DEPTH_M * 0.70;
+
+    const TAU_ACC    = 0.20;
+    const TAU_WAKE   = 0.0786;
+    const TAU_THRUST = 0.0926;
+
+    // Маленькая планета из файла index.html
+    const PLANET_R = 30000;
+    const GM_EARTH = 9.80665 * PLANET_R * PLANET_R; // Гравитационный параметр для обеспечения земного g (9.81 m/s²)
+
+    const ATMOSPHERE_TABLE = [
+        [0, 1.225], [10000, 0.4135], [20000, 0.08891], [30000, 0.01841],
+        [40000, 0.003996], [50000, 0.001027], [60000, 0.0003097],
+        [70000, 8.283e-5], [80000, 1.846e-5], [90000, 3.416e-6],
+        [100000, 5.604e-7], [120000, 2.222e-8]
+    ];
+    const RHO_SEA_LEVEL = 1.225;
+
+    function getAtmosphericDensity(altitudeMeters) {
+        const h = Math.max(0, altitudeMeters);
+        if (h <= ATMOSPHERE_TABLE[0][0]) return RHO_SEA_LEVEL;
+        for (let i = 0; i < ATMOSPHERE_TABLE.length - 1; i++) {
+            const a = ATMOSPHERE_TABLE[i], b = ATMOSPHERE_TABLE[i + 1];
+            if (h <= b[0]) {
+                const f = (h - a[0]) / (b[0] - a[0]);
+                return Math.exp(Math.log(a[1]) * (1 - f) + Math.log(b[1]) * f);
+            }
+        }
+        const top = ATMOSPHERE_TABLE[ATMOSPHERE_TABLE.length - 1];
+        return top[1] * Math.exp(-(h - top[0]) / 20000.0);
+    }
+
+    function smoothStep(edge0, edge1, x) {
+        const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3 - 2 * t);
+    }
+
+    let worldX = 0, worldY = 0;
+    let vx = 0, vy = 0;
+    let smoothCamX = 0, smoothCamY = 0;
+    let zoom = 30000.0;
+
+    let currentAttackAngle = 0.0;
+    let angularVelocity = 0.0;
+    const momentOfInertia = 1200.0;
+    const rotationalDamping = 0.15;
+    let currentPhase = 0;
+
+    let autoRateIntegral = 0;
+    let autoPitchCommand = 0;
+    let activePitchModulation = 0;
+    const AUTO_RATE_KP = 3.0;
+    const AUTO_RATE_KI = 0.008;
+    const AUTO_RATE_INTEGRAL_LIMIT = 30.0;
+    const AUTO_COMMAND_LIMIT = 1.0;
+    const AUTO_COMMAND_SLEW = 0.05;
+
+    let resistanceAccumulatorJ = 0;
+    let wakeEnergyPosJ = 0;
+    let wakeEnergyNegJ = 0;
+    let smoothedThrustN = 0;
+    let peakDragPowerW = 0;
+    let lastWaveDir = 0;
+    let isCrashed = false;
+
+    // Рельеф маленькой планеты из файла index.html
+    const numTerrainPoints = 1440;
+    const terrain = [];
+    for (let i = 0; i < numTerrainPoints; i++) {
+        let angle = (i / numTerrainPoints) * 2 * Math.PI;
+        let h = Math.sin(angle * 4) * 200;
+        h += Math.abs(Math.sin(angle * 13)) * 150;
+        h += Math.cos(angle * 29) * 80;
+        h -= Math.pow(Math.abs(Math.cos(angle * 5 + 2)), 6) * 100;
+        h += Math.pow(Math.abs(Math.sin(angle * 53)), 2) * 40;
+        h += Math.abs(Math.sin(angle * 107)) * 20;
+      // --- Мелкий шум и небольшие холмы (высокие частоты) ---
+        h += Math.sin(angle * 193) * 12; // Средний шум
+        h += Math.cos(angle * 387) * 6;  // Мелкая рябь
+        h += Math.sin(angle * 721) * 3;  // Очень мелкие детали (текстура)
+        terrain.push(h);
+    }
+
+    function getTerrainHeightExact(angle) {
+        if (angle < 0) angle += 2 * Math.PI;
+        angle = angle % (2 * Math.PI);
+        let idx = (angle / (2 * Math.PI)) * numTerrainPoints;
+        let i1 = Math.floor(idx) % numTerrainPoints;
+        let i2 = (i1 + 1) % numTerrainPoints;
+        let frac = idx - Math.floor(idx);
+        return terrain[i1] * (1 - frac) + terrain[i2] * frac;
+    }
+
+    let startAngle = -Math.PI / 2;
+    let startRadius = PLANET_R + getTerrainHeightExact(startAngle) + 0.0;
+    worldX = Math.cos(startAngle) * startRadius;
+    worldY = Math.sin(startAngle) * startRadius;
+    vx = 0; vy = 0;
+    smoothCamX = worldX;
+    smoothCamY = worldY;
+
+    const colorLUT = [];
+    const colorStops = [
+        {t: 0.00, r: 0, g: 77, b: 153},
+        {t: 0.10, r: 0, g: 183, b: 255},
+        {t: 0.22, r: 0, g: 255, b: 208},
+        {t: 0.38, r: 0, g: 255, b: 90},
+        {t: 0.55, r: 235, g: 235, b: 0},
+        {t: 0.75, r: 255, g: 120, b: 0},
+        {t: 1.00, r: 255, g: 15, b: 0}
+    ];
+    for (let i = 0; i < 1024; i++) {
+        let t = i / 1023;
+        let r, g, b;
+        for (let j = 0; j < colorStops.length - 1; j++) {
+            if (t >= colorStops[j].t && t <= colorStops[j + 1].t) {
+                let range = colorStops[j + 1].t - colorStops[j].t;
+                let frac = (t - colorStops[j].t) / range;
+                r = colorStops[j].r + (colorStops[j + 1].r - colorStops[j].r) * frac;
+                g = colorStops[j].g + (colorStops[j + 1].g - colorStops[j].g) * frac;
+                b = colorStops[j].b + (colorStops[j + 1].b - colorStops[j].b) * frac;
+                break;
+            }
+        }
+        colorLUT.push([Math.floor(r), Math.floor(g), Math.floor(b)]);
+    }
+
+    const inputs = {
+        attack: document.getElementById('attackAngle'),
+        slide: document.getElementById('slideAngle'),
+        freq: document.getElementById('baseFreq'),
+        amp: document.getElementById('amplitude'),
+        asym: document.getElementById('asymmetry'),
+        mass: document.getElementById('mass'),
+        buoyancy: document.getElementById('buoyancy'),
+        feedback: document.getElementById('feedbackCoef'),
+        auto: document.getElementById('autoDamping')
+    };
+
+    const attackSlider = document.getElementById('attackAngle');
+    ['mouseup', 'touchend', 'pointerup'].forEach(eventType => {
+        attackSlider.addEventListener(eventType, () => {
+            attackSlider.value = 0.0;
+            attackSlider.dispatchEvent(new Event('input'));
+        });
+    });
+
+    function resizeCanvas() {
+        const rect = canvas.parentElement ? canvas.parentElement.getBoundingClientRect() : { width: 0, height: 0 };
+        const baseDimension = 450;
+        let w, h;
+        if (rect.width > 0 && rect.height > 0) {
+            if (rect.width > rect.height) {
+                h = baseDimension;
+                w = Math.round(baseDimension * (rect.width / rect.height));
+            } else {
+                w = baseDimension;
+                h = Math.round(baseDimension * (rect.height / rect.width));
+            }
+        } else {
+            w = baseDimension;
+            h = baseDimension;
+        }
+        if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+            cfdCanvas.width = w;
+            cfdCanvas.height = h;
+        }
+    }
+    window.addEventListener('resize', resizeCanvas);
+
+    function getDynamicResonatorMask(attackDeg, slideDeg, phase, ampM, dynFreq, asymVal, pitchModulation) {
+        const alpha = attackDeg * Math.PI / 180;
+        const cosA = Math.cos(alpha), sinA = Math.sin(alpha);
+        const slideRad = slideDeg * Math.PI / 180;
+        const wWave = Math.abs(Math.sin(slideRad));
+        const wPerp = Math.abs(Math.cos(slideRad));
+        const slideSign = Math.sign(Math.cos(slideRad)) >= 0 ? 1.0 : -1.0;
+
+        const semiMajor = PHYS_SEMI_MAJOR_M;
+        const semiMinor = PHYS_SEMI_MINOR_M;
+        const wavelength = 0.85;
+        const hasAsym = asymVal > 1e-4;
+        const asymFactor = hasAsym ? Math.min(1.0, asymVal / 10.0) : 0.0;
+
+        let mask = new Uint8Array(N * N);
+        let activeCells = [];
+        let surfaceSpeedSum = 0;
+        let activeCount = 0;
+
+        const shipGridX = worldX / CELL_SIZE_M;
+        const shipGridY = worldY / CELL_SIZE_M;
+        const box = Math.ceil(Math.max(semiMajor, semiMinor) / CELL_SIZE_M) + 2;
+
+        for (let gy = -box; gy <= box; gy++) {
+            for (let gx = -box; gx <= box; gx++) {
+                let Xc = gx * CELL_SIZE_M;
+                let Yc = gy * CELL_SIZE_M;
+                let Xr = Xc * cosA + Yc * sinA;
+                let Yr = -Xc * sinA + Yc * cosA;
+                let xNorm = Math.max(-1.0, Math.min(1.0, Xr / semiMajor));
+                let wavePitchAsymmetry = (Xr / semiMajor) * pitchModulation;
+                let localPhase = phase + wavePitchAsymmetry * Math.PI * 0.5;
+                let localAmp = ampM * (1.0 + wavePitchAsymmetry * 0.4);
+
+                let rawSin = Math.sin(localPhase);
+                let rawCos = Math.cos(localPhase);
+                let servoMotionProfile = rawSin + (asymFactor * 0.6) * Math.sin(2.0 * localPhase) - (asymFactor * 0.25) * Math.cos(3.0 * localPhase);
+                let warpedPhaseMedusa = localPhase - (hasAsym ? asymFactor * servoMotionProfile * wPerp * 1.2 : 0);
+
+                let centerBow = (1.0 - xNorm * xNorm);
+                let bowAmplitude = localAmp * slideSign;
+                let bowOffset = bowAmplitude * Math.sin(warpedPhaseMedusa) * centerBow;
+                let shipLength = semiMajor * 2.0;
+                let k = (2.0 * Math.PI) / (shipLength * Math.max(0.1, wavelength));
+                const travelSign = Math.sign(slideDeg) || 1.0;
+                let wavePhaseShift = Xr * k * travelSign - localPhase;
+                let tailAmplification = 1.0 + (asymFactor * 1.2) * (-Xr / semiMajor * travelSign);
+                
+                let waveAmplitude = localAmp * tailAmplification;
+                let waveOffset = waveAmplitude * Math.sin(wavePhaseShift) * wWave;
+                let totalOffset = (bowOffset * wPerp) + (waveOffset * wWave);
+                let YrBent = Yr - totalOffset;
+
+                if ((Xr * Xr) / (semiMajor * semiMajor) + (YrBent * YrBent) / (semiMinor * semiMinor) <= 1.0) {
+                    let mapX = Math.floor(shipGridX + gx);
+                    let mapY = Math.floor(shipGridY + gy);
+                    let wrapX = (mapX % N + N) % N;
+                    let wrapY = (mapY % N + N) % N;
+                    mask[wrapY * N + wrapX] = 1;
+                    activeCells.push({wrapX, wrapY});
+
+                    let dOffsetdPhase = (localAmp * slideSign * Math.cos(warpedPhaseMedusa) * centerBow * wPerp) +
+                                        (localAmp * tailAmplification * Math.cos(wavePhaseShift) * wWave);
+                    let v_n = dOffsetdPhase * (2 * Math.PI * dynFreq);
+                    surfaceSpeedSum += Math.abs(v_n);
+                    activeCount++;
+                }
+            }
+        }
+        const avgSurfaceSpeed = activeCount > 0 ? surfaceSpeedSum / activeCount : 0;
+        return {mask, activeCells, avgSurfaceSpeed, semiMajor, semiMinor};
+    }
+
+    function physicsStep(dt) {
+        if (isCrashed) return;
+
+        const attack = currentAttackAngle;
+        const slide = parseFloat(inputs.slide.value);
+        const freq = parseFloat(inputs.freq.value);
+        const ampCm = parseFloat(inputs.amp.value);
+        const ampM = ampCm / 100.0;
+        const asym = parseFloat(inputs.asym.value);
+        const mass = parseFloat(inputs.mass.value);
+        const buoyancyVal = parseFloat(inputs.buoyancy.value);
+        const feedbackMultiplier = parseFloat(inputs.feedback.value);
+        const rawPitchMod = parseFloat(inputs.attack.value);
+        const manualPitchModulation = -rawPitchMod;
+
+        document.getElementById('valSlide').innerText = slide + "°";
+        document.getElementById('valAmp').innerText = ampCm.toFixed(1) + " cm";
+        document.getElementById('valFreq').innerText = freq.toFixed(1) + " Hz";
+        document.getElementById('valAsym').innerText = asym.toFixed(2);
+        document.getElementById('valMass').innerText = mass.toFixed(0) + " kg";
+        document.getElementById('valBuoyancy').innerText = buoyancyVal.toFixed(3);
+        document.getElementById('valFeedback').innerText = feedbackMultiplier.toFixed(2);
+
+        let dist = Math.sqrt(worldX * worldX + worldY * worldY);
+        let angleToCenter = Math.atan2(worldY, worldX);
+        let surfaceOffset = getTerrainHeightExact(angleToCenter);
+
+        const radialAltitude = dist - PLANET_R;
+        const altitudeAgl = radialAltitude - surfaceOffset;
+        const altitudeMeters = Math.max(0, altitudeAgl);
+        const atmosphereAltitudeMeters = Math.max(0, radialAltitude);
+
+        const rhoKgM3 = getAtmosphericDensity(atmosphereAltitudeMeters);
+        let densityNorm = Math.max(0, Math.min(1, rhoKgM3 / RHO_SEA_LEVEL));
+
+        const waveControlGainEstimate = (smoothedThrustN + peakDragPowerW * 0.0008) * 0.45 * densityNorm;
+        const pitchActuatorGain = waveControlGainEstimate - 0.05;
+        const autoDampingEnabled = inputs.auto.checked;
+
+        let pitchModulation = manualPitchModulation;
+        inputs.attack.disabled = false;
+      
+        if (autoDampingEnabled) {
+            if (Math.abs(pitchActuatorGain) > 0.04) {
+                const angleError = currentAttackAngle;
+                const candidateIntegral = Math.max(-AUTO_RATE_INTEGRAL_LIMIT, Math.min(AUTO_RATE_INTEGRAL_LIMIT, autoRateIntegral + angleError * dt));
+                
+                const K_P = 10.0;
+                const K_D = 0.0;
+                const K_I = 0.0;
+              
+                const desiredControlMoment = -(K_P * angleError + K_D * angularVelocity + K_I * candidateIntegral);
+                const rawAutoCommand = desiredControlMoment / pitchActuatorGain;
+                const targetAutoCommand = Math.max(-AUTO_COMMAND_LIMIT, Math.min(AUTO_COMMAND_LIMIT, rawAutoCommand));
+                if (Math.abs(rawAutoCommand) <= AUTO_COMMAND_LIMIT) autoRateIntegral = candidateIntegral;
+                const commandDelta = targetAutoCommand - autoPitchCommand;
+                autoPitchCommand += Math.max(-AUTO_COMMAND_SLEW, Math.min(AUTO_COMMAND_SLEW, commandDelta));
+            } else {
+                autoPitchCommand *= 0.85;
+            }
+            pitchModulation = Math.max(-1.0, Math.min(1.0, manualPitchModulation + autoPitchCommand));
+        } else {
+            autoRateIntegral = 0;
+            autoPitchCommand = 0;
+            pitchModulation = manualPitchModulation;
+        }
+        
+        activePitchModulation = pitchModulation;
+
+        document.getElementById('valAttack').innerText =
+            (autoDampingEnabled ? 'PILOT + AUTO ' + pitchModulation.toFixed(2) : rawPitchMod.toFixed(2)) +
+            '  |  α ' + Math.round(currentAttackAngle) + '°';
+        document.getElementById('valAuto').innerText = autoDampingEnabled ? 'ON' : 'OFF';
+
+        let pressureDamping = 1.0 / (1.0 + densityNorm * 2.5 + (peakDragPowerW / 1e5) * 0.1);
+        let effectiveAmpM = ampM * pressureDamping;
+
+        let normalX = worldX / dist;
+        let normalY = worldY / dist;
+
+        let gAccel = GM_EARTH / (dist * dist);
+        let gForce = gAccel * mass;
+
+        let buoyForce = DISPLACED_VOLUME_M3 * rhoKgM3 * gAccel * buoyancyVal;
+        let netGForce = gForce - buoyForce;
+        let gravX = -normalX * netGForce;
+        let gravY = -normalY * netGForce;
+
+        let feedbackStrength = (peakDragPowerW / 5e4) * 0.05 * feedbackMultiplier;
+        let dynFreq = Math.max(0.0, freq - feedbackStrength * freq);
+        let dynAsym = Math.min(10.8, asym + feedbackStrength * 0.6);
+        const hasAsymmetry = dynAsym > 1e-4;
+        const asymFactorVal = Math.min(1.0, dynAsym / 10.0);
+
+        let dPhase = 2 * Math.PI * dynFreq * dt;
+        let warpedPhase = currentPhase;
+        const slideRad = slide * Math.PI / 180;
+        let wPerp = Math.abs(Math.cos(slideRad));
+        if (wPerp > 0.0 && hasAsymmetry) {
+            warpedPhase = currentPhase + asymFactorVal * 0.4 * Math.cos(currentPhase);
+        }
+        currentPhase += dPhase;
+
+        let vMax = 2 * Math.PI * dynFreq * Math.max(effectiveAmpM, 1e-6);
+        let vTarget = 0;
+        if (hasAsymmetry) {
+            vTarget = -vMax * Math.sin(warpedPhase) * (1.0 + asymFactorVal * Math.sign(Math.cos(currentPhase)));
+        } else {
+            vTarget = -vMax * Math.sin(currentPhase);
+        }
+
+        let absolutePitch = angleToCenter + Math.PI / 2 + (attack * Math.PI / 180);
+        let { activeCells, avgSurfaceSpeed } = getDynamicResonatorMask(
+            absolutePitch * 180 / Math.PI,
+            slide,
+            currentPhase,
+            effectiveAmpM,
+            dynFreq,
+            dynAsym,
+            pitchModulation
+        );
+
+        const v_surf = Math.abs(avgSurfaceSpeed) || Math.abs(vTarget);
+        const dynamicP = 0.5 * rhoKgM3 * v_surf * v_surf;
+        let deltaP_analytic = dynamicP * (0.4 + 0.6 * asymFactorVal) * (0.3 + densityNorm);
+
+        let lbmPressureSum = 0;
+        activeCells.forEach(cell => { lbmPressureSum += p1[cell.wrapY * N + cell.wrapX]; });
+        let lbmAvgFieldPressure = activeCells.length > 0 ? lbmPressureSum / activeCells.length : 0;
+        let deltaP_field = Math.max(0, -lbmAvgFieldPressure) * 40.0 * densityNorm;
+        let deltaP = Math.max(deltaP_analytic, deltaP_field);
+
+        let A_eff = RESONATOR_AREA_M2 * 0.85 * (0.5 + 0.5 * densityNorm);
+
+        const P_in = deltaP * A_eff * Math.max(v_surf, 1e-6);
+        const dE_in = P_in * dt;
+
+        if (P_in > peakDragPowerW) peakDragPowerW = P_in;
+        peakDragPowerW *= Math.exp(-dt / TAU_ACC);
+
+        resistanceAccumulatorJ += dE_in;
+        resistanceAccumulatorJ *= Math.exp(-dt / TAU_ACC);
+
+        const currentDir = (Math.abs(vTarget) > 1e-6) ? Math.sign(vTarget) : 0.0;
+      
+        let velocityMagnitude = Math.max(v_surf, 1e-3);
+        let reynoldsNumber = (rhoKgM3 * velocityMagnitude * L_COLLAPSE_M) / DYNAMIC_VISCOSITY;
+
+        let viscousDissipationLoss = 1.0 / (1.0 + 0.0001 * reynoldsNumber) + (reynoldsNumber / (1e6 + reynoldsNumber));
+        let theoreticalEfficiency = Math.max(0.05, Math.min(0.95, 1.0 - viscousDissipationLoss * 0.5));
+
+        let deltaP_norm = Math.max(0, deltaP) / DELTA_P_REF_PA;
+        let amplitude_norm = effectiveAmpM / 0.15;
+
+        let etaCol = theoreticalEfficiency * (deltaP_norm / (1.0 + deltaP_norm)) * (amplitude_norm / (1.0 + amplitude_norm));
+        if (!hasAsymmetry) etaCol = 0;
+
+        let kShock = 1.0 + 0.8 * Math.min(2.0, deltaP_norm);
+        
+        if (currentDir !== 0 && lastWaveDir !== 0 && currentDir !== lastWaveDir) {
+            let boostEnergy = Math.max(0, etaCol * resistanceAccumulatorJ * kShock);
+            if (lastWaveDir > 0) wakeEnergyPosJ = boostEnergy;
+            else wakeEnergyNegJ = boostEnergy;
+            resistanceAccumulatorJ *= 0.35;
+        }
+        if (currentDir !== 0) lastWaveDir = currentDir;
+
+        const wakeDecay = Math.exp(-dt / TAU_WAKE);
+        wakeEnergyPosJ *= wakeDecay;
+        wakeEnergyNegJ *= wakeDecay;
+
+        let energyDiff = wakeEnergyPosJ - wakeEnergyNegJ;
+        let releaseForceN = energyDiff / Math.max(1e-6, L_COLLAPSE_M);
+
+        const alphaSmooth = 1 - Math.exp(-dt / TAU_THRUST);
+        smoothedThrustN += (releaseForceN - smoothedThrustN) * alphaSmooth;
+        let thrustN = smoothedThrustN * densityNorm;
+
+        let pressureInjection = (vTarget / Math.max(1e-3, vMax)) * 2.0 * densityNorm;
+        activeCells.forEach(cell => {
+            p1[cell.wrapY * N + cell.wrapX] += pressureInjection * 0.15;
+        });
+
+        let wingNormalX = -Math.sin(absolutePitch);
+        let wingNormalY =  Math.cos(absolutePitch);
+        let wingPlaneX  =  Math.cos(absolutePitch);
+        let wingPlaneY  =  Math.sin(absolutePitch);
+
+        let betaRad = -slide * Math.PI / 180;
+        let thrustDirX = wingNormalX * Math.cos(betaRad) + wingPlaneX * Math.sin(betaRad);
+        let thrustDirY = wingNormalY * Math.cos(betaRad) + wingPlaneY * Math.sin(betaRad);
+        let thrustVecX = thrustN * thrustDirX;
+        let thrustVecY = thrustN * thrustDirY;
+
+        let airVelX = -vx, airVelY = -vy;
+        let speedSq = airVelX * airVelX + airVelY * airVelY;
+        let speed = Math.sqrt(speedSq);
+        let fx_drag = 0, fy_drag = 0, liftForceX = 0, liftForceY = 0, aeroTorque = 0;
+
+        if (speed > 0.5) {
+            const windDirX = airVelX / speed;
+            const windDirY = airVelY / speed;
+            const cosAlpha = windDirX * wingPlaneX + windDirY * wingPlaneY;
+            const sinAlpha = windDirX * wingNormalX + windDirY * wingNormalY;
+            const alpha = Math.atan2(sinAlpha, cosAlpha);
+            const Cl = 2.5 * Math.sin(2 * alpha);
+            const Cd = 0.05 + 1.8 * Math.sin(alpha) * Math.sin(alpha);
+            const dynamicPressure = 0.5 * rhoKgM3 * speedSq;
+            const A_ref = RESONATOR_AREA_M2 * 0.7;
+            liftForceX = dynamicPressure * Cl * A_ref * (-windDirY);
+            liftForceY = dynamicPressure * Cl * A_ref * ( windDirX);
+            fx_drag = dynamicPressure * Cd * A_ref * windDirX;
+            fy_drag = dynamicPressure * Cd * A_ref * windDirY;
+            if (densityNorm > 0) {
+                aeroTorque = dynamicPressure * A_ref * RESONATOR_RADIUS_M * (0.15 * Math.sin(alpha) * Math.cos(alpha));
+            }
+        }
+
+        let waveTorqueNatural = 0;
+        if (effectiveAmpM > 0.001 && dynFreq > 0.001) {
+            waveTorqueNatural = dynAsym * Math.sin(currentPhase) * 0.08 *
+                Math.min(1.0, effectiveAmpM / 0.15) * (dynFreq / 8.0) * 50;
+        }
+        let waveTorqueControl = pitchModulation * (smoothedThrustN + peakDragPowerW * 0.0005) * 0.45 * densityNorm;
+        let waveConversionFactor = Math.min(1.0, (Math.abs(waveTorqueControl) + Math.abs(waveTorqueNatural)) / (Math.abs(aeroTorque) + 1e-5));
+        let residualAeroTorque = aeroTorque * (1 - waveConversionFactor);
+        let totalWaveTorque = waveTorqueNatural + waveTorqueControl + residualAeroTorque;
+        let effectiveRotationalDamping = rotationalDamping * (0.15 + 0.85 * densityNorm);
+        let angularAcceleration = (totalWaveTorque / momentOfInertia) - (angularVelocity * effectiveRotationalDamping);
+        angularVelocity += angularAcceleration * dt;
+        currentAttackAngle += (angularVelocity * 180 / Math.PI) * dt;
+
+        let viscousDamping = 0.08 * densityNorm * mass * 0.1;
+        let total_fx = thrustVecX + fx_drag + liftForceX + gravX - (vx * viscousDamping);
+        let total_fy = thrustVecY + fy_drag + liftForceY + gravY - (vy * viscousDamping);
+        vx += (total_fx / mass) * dt;
+        vy += (total_fy / mass) * dt;
+        worldX += vx * dt;
+        worldY += vy * dt;
+
+        const groundContactAltitude = 2.5;
+        if (altitudeAgl <= groundContactAltitude) {
+            let vNorm = vx * normalX + vy * normalY;
+            if (vNorm < 0) {
+                if (Math.abs(vNorm) > 25) {
+                    isCrashed = true;
+                    document.getElementById('crashScreen').style.display = 'flex';
+                } else {
+                    vx -= 1.6 * vNorm * normalX;
+                    vy -= 1.6 * vNorm * normalY;
+                    vx *= 0.7; vy *= 0.7;
+                    let pushOut = groundContactAltitude - altitudeAgl;
+                    worldX += normalX * pushOut;
+                    worldY += normalY * pushOut;
+                }
+            }
+        }
+
+        const vRadial = vx * normalX + vy * normalY;          
+        const tangentX = -normalY;
+        const tangentY =  normalX;
+        const vTangential = vx * tangentX + vy * tangentY;    
+
+        const speedTotal = Math.sqrt(vx * vx + vy * vy);
+        let dirArrow = "·";
+        if (speedTotal > 0.3) {
+            const angleFromHorizon = Math.atan2(vRadial, vTangential) * 180 / Math.PI;
+            if (angleFromHorizon >= -22.5 && angleFromHorizon < 22.5) dirArrow = "→";
+            else if (angleFromHorizon >= 22.5 && angleFromHorizon < 67.5) dirArrow = "↗";
+            else if (angleFromHorizon >= 67.5 && angleFromHorizon < 112.5) dirArrow = "↑";
+            else if (angleFromHorizon >= 112.5 && angleFromHorizon < 157.5) dirArrow = "↖";
+            else if (angleFromHorizon >= 157.5 || angleFromHorizon < -157.5) dirArrow = "←";
+            else if (angleFromHorizon >= -157.5 && angleFromHorizon < -112.5) dirArrow = "↙";
+            else if (angleFromHorizon >= -112.5 && angleFromHorizon < -67.5) dirArrow = "↓";
+            else if (angleFromHorizon >= -67.5 && angleFromHorizon < -22.5) dirArrow = "↘";
+        }
+
+        const physicalSpeed = speedTotal;
+
+        document.getElementById('telemetry').innerHTML =
+            `ALT : ${(altitudeMeters / 1000).toFixed(3)} km<br>` +
+            
+            
+            `SPD : ${physicalSpeed.toFixed(1)} m/s<br>` +
+            
+            
+            `THR : ${thrustN.toFixed(1)} N<br>` +
+            
+            
+            
+            `P_in : ${(P_in / 1000).toFixed(2)} kW<br>` +
+            `v_max : ${(2 * Math.PI * dynFreq * effectiveAmpM * (1.0 + (asym / 10.0) * 0.4)).toFixed(2)} m/s<br>` +
+            
+            `ΔP : ${deltaP.toFixed(1)} Pa<br>`;
+            
+    }
+
+    function computeWaves() {
+        let waveDecay = 0.9;
+        for (let i = 0; i < N; i++) {
+            for (let j = 0; j < N; j++) {
+                let idx = i * N + j;
+                let up = ((i - 1 + N) % N) * N + j;
+                let dn = ((i + 1) % N) * N + j;
+                let lf = i * N + ((j - 1 + N) % N);
+                let rt = i * N + ((j + 1) % N);
+                p2[idx] = (p1[up] + p1[dn] + p1[lf] + p1[rt]) / 2 - p2[idx];
+                p2[idx] *= waveDecay;
+            }
+        }
+        let temp = p1; p1 = p2; p2 = temp;
+    }
+
+    function drawWorld() {
+        smoothCamX += (worldX - smoothCamX) * 0.95;
+        smoothCamY += (worldY - smoothCamY) * 0.95;
+        let camAngleToCenter = Math.atan2(smoothCamY, smoothCamX);
+        let worldRotation = -camAngleToCenter - Math.PI / 2;
+        let dist = Math.sqrt(smoothCamX * smoothCamX + smoothCamY * smoothCamY);
+        let camAlt = dist - PLANET_R;
+        let skyDensity = Math.max(0, Math.min(1, getAtmosphericDensity(Math.max(0, camAlt)) / RHO_SEA_LEVEL));
+        ctx.fillStyle = `rgb(${Math.floor(6 * skyDensity)}, ${Math.floor(30 * skyDensity)}, ${Math.floor(60 * skyDensity)})`;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.save();
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate(worldRotation);
+        const visualScale = zoom * 0.00015;
+        ctx.scale(visualScale, visualScale);
+        ctx.translate(-smoothCamX, -smoothCamY);
+
+        // Атмосферное свечение для маленькой планеты
+        {
+            const outerR = PLANET_R + 3600.0;
+            const surfaceStop = PLANET_R / outerR;
+            const gradient = ctx.createRadialGradient(0, 0, 0, 0, 0, outerR);
+            gradient.addColorStop(0.0, `rgba(70, 140, 220, 0)`);
+            gradient.addColorStop(surfaceStop, `rgba(120, 180, 255, 0.25)`);
+            gradient.addColorStop(1.0, `rgba(70, 140, 220, 0)`);
+            ctx.fillStyle = gradient;
+            ctx.beginPath(); ctx.arc(0, 0, outerR, 0, Math.PI * 2); ctx.fill();
+        }
+
+        const planetVisualScale = Math.max(1.0, (2.5 / Math.max(visualScale, 1e-12)) / PLANET_R);
+        ctx.save();
+        ctx.scale(planetVisualScale, planetVisualScale);
+        ctx.beginPath();
+        for (let i = 0; i <= numTerrainPoints; i++) {
+            let a = (i % numTerrainPoints) * 2 * Math.PI / numTerrainPoints;
+            let r = PLANET_R + terrain[i % numTerrainPoints];
+            let px = Math.cos(a) * r;
+            let py = Math.sin(a) * r;
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.lineTo(0, 0);
+        
+        // Визуальный стиль маленькой планеты из файла index.html
+        ctx.fillStyle = '#1d2b11';
+        ctx.fill();
+        ctx.restore();
+        ctx.restore();
+    }
+
+    function drawCFD() {
+        if (!canvas.width || !canvas.height) return;
+        let imgData = cfdCtx.createImageData(canvas.width, canvas.height);
+        let data = imgData.data;
+        const cfdAltitudeMeters = Math.max(0, Math.sqrt(worldX * worldX + worldY * worldY) - PLANET_R);
+        let localDensity = Math.max(0, Math.min(1, getAtmosphericDensity(cfdAltitudeMeters) / RHO_SEA_LEVEL));
+        if (localDensity <= 0) return;
+
+        let camAngleToCenter = Math.atan2(smoothCamY, smoothCamX);
+        let worldRotation = -camAngleToCenter - Math.PI / 2;
+        let cosR = Math.cos(-worldRotation);
+        let sinR = Math.sin(-worldRotation);
+        const visualScale = zoom * 0.00015;
+        const fieldRadius = N * CELL_SIZE_M * 0.45;
+
+        for (let y = 0; y < canvas.height; y += 2) {
+            for (let x = 0; x < canvas.width; x += 2) {
+                let dx = (x - canvas.width / 2) / visualScale;
+                let dy = (y - canvas.height / 2) / visualScale;
+                let rx = dx * cosR - dy * sinR;
+                let ry = dx * sinR + dy * cosR;
+                let wX = smoothCamX + rx;
+                let wY = smoothCamY + ry;
+
+                if (Math.hypot(wX - worldX, wY - worldY) > fieldRadius) continue;
+
+                let gx = (Math.floor(wX / CELL_SIZE_M) % N + N) % N;
+                let gy = (Math.floor(wY / CELL_SIZE_M) % N + N) % N;
+                let val = p1[gy * N + gx];
+              // Делаем минимальный порог плотности, чтобы волны не пропадали на высоте в ноль
+                let visualDensity = Math.max(0.002, localDensity); 
+
+// Используем квадратный корень (Math.sqrt) для усиления слабых сигналов вдалеке 
+// и увеличиваем базовый коэффициент яркости с 300 до 1200
+               // let alpha = Math.min(255, Math.sqrt(Math.abs(val)) * 300 * visualDensity);
+              
+
+                let alpha = Math.min(255, Math.abs(val) * 300 * localDensity);
+                if (alpha > 1) {
+                    let t = val > 0 ? 0.25 + (val * 0.812) : 0.25 - (Math.abs(val) * 0.812);
+                    t = Math.max(0, Math.min(1, t));
+                    let color = colorLUT[Math.floor(t * 1023)];
+                    for (let idy = 0; idy < 2; idy++) {
+                        for (let idx = 0; idx < 2; idx++) {
+                            let pxIdx = ((y + idy) * canvas.width + (x + idx)) * 4;
+                            if (pxIdx >= 0 && pxIdx < data.length) {
+                                data[pxIdx] = color[0];
+                                data[pxIdx + 1] = color[1];
+                                data[pxIdx + 2] = color[2];
+                                data[pxIdx + 3] = alpha;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cfdCtx.putImageData(imgData, 0, 0);
+        ctx.drawImage(cfdCanvas, 0, 0);
+    }
+
+    function drawShip() {
+        if (isCrashed) return;
+        ctx.save();
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        let camAngleToCenter = Math.atan2(smoothCamY, smoothCamX);
+        let worldRotation = -camAngleToCenter - Math.PI / 2;
+        ctx.rotate(worldRotation);
+        const visualScale = zoom * 0.00015;
+        ctx.scale(visualScale, visualScale);
+        ctx.translate(worldX - smoothCamX, worldY - smoothCamY);
+
+        let angleToCenter = Math.atan2(worldY, worldX);
+        let absolutePitch = angleToCenter + Math.PI / 2 + (currentAttackAngle * Math.PI / 180);
+        ctx.rotate(absolutePitch);
+
+        const semiMajor = PHYS_SEMI_MAJOR_M;
+        const semiMinor = PHYS_SEMI_MINOR_M;
+        let size = semiMinor;
+
+        ctx.fillStyle = "#e0e0e0";
+        ctx.beginPath();
+        ctx.arc(0, -size * 0.35, size * 0.9, 0, Math.PI * 2);
+        ctx.fill();
+
+        const slideDeg = parseFloat(inputs.slide.value);
+        const ampM = parseFloat(inputs.amp.value) / 100.0;
+        const asymVal = parseFloat(inputs.asym.value);
+        const pitchModulation = activePitchModulation;
+        const slideRad = slideDeg * Math.PI / 180;
+        const wWave = Math.abs(Math.sin(slideRad));
+        const wPerp = Math.abs(Math.cos(slideRad));
+        const slideSign = Math.sign(Math.cos(slideRad)) >= 0 ? 1.0 : -1.0;
+        const wavelength = 0.85;
+        const hasAsym = asymVal > 1e-4;
+        const asymFactor = hasAsym ? Math.min(1.0, asymVal / 10.0) : 0.0;
+
+        let upperPoints = [], lowerPoints = [];
+        for (let i = 0; i <= 120; i++) {
+            let theta = Math.PI * (i / 120);
+            let Xr = semiMajor * Math.cos(theta);
+            let xNorm = Math.max(-1.0, Math.min(1.0, Xr / semiMajor));
+            let wavePitchAsymmetry = (Xr / semiMajor) * pitchModulation;
+            let localPhase = currentPhase + wavePitchAsymmetry * Math.PI * 0.5;
+            let localAmp = ampM * (1.0 + wavePitchAsymmetry * 0.4);
+            let warpedPhaseMedusa = localPhase - (hasAsym ? asymFactor * Math.sin(localPhase) * wPerp : 0);
+            let centerBow = (1.0 - xNorm * xNorm);
+            let bowOffset = localAmp * slideSign * Math.sin(warpedPhaseMedusa) * centerBow;
+
+            let k = (2.0 * Math.PI) / (semiMajor * 2.0 * Math.max(0.1, wavelength));
+            const travelSign = Math.sign(slideDeg) || 1.0;
+            let wavePhaseShift = Xr * k * travelSign - localPhase;
+            let tailAmplification = 1.0 + (asymFactor * 1.2) * (-Xr / semiMajor * travelSign);
+            let waveOffset = localAmp * tailAmplification * Math.sin(wavePhaseShift) * wWave;
+
+            let totalOffset = (bowOffset * wPerp) + (waveOffset * wWave);
+            let yEllipseSpan = semiMinor * Math.sin(theta);
+            upperPoints.push({ x: Xr, y: totalOffset - yEllipseSpan });
+            lowerPoints.push({ x: Xr, y: totalOffset + yEllipseSpan });
+        }
+
+        ctx.fillStyle = "#e0e0e0";
+        ctx.beginPath();
+        ctx.moveTo(upperPoints[0].x, upperPoints[0].y);
+        for (let p of upperPoints) ctx.lineTo(p.x, p.y);
+        for (let i = lowerPoints.length - 1; i >= 0; i--) ctx.lineTo(lowerPoints[i].x, lowerPoints[i].y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+    }
+
+    let initialDist = null;
+    let baseZoom = 10000.0;
+    canvas.addEventListener('touchstart', function (e) {
+        if (e.touches.length === 2) {
+            initialDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            baseZoom = zoom;
+        }
+    });
+  
+    canvas.addEventListener('touchmove', function (e) {
+        if (e.touches.length === 2 && initialDist !== null) {
+            e.preventDefault();
+            let dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            let newZoom = baseZoom * (dist / initialDist);
+            zoom = Math.max(1000.0, Math.min(200000.0, newZoom));
+        }
+    }, { passive: false });
+  
+    canvas.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        if (e.deltaY < 0) {
+            zoom = Math.min(200000.0, zoom * 1.15);
+        } else {
+            zoom = Math.max(1000.0, zoom / 1.15);
+        }
+    }, { passive: false });
+  
+    function drawVectorIndicator() {
+        const size = 110, margin = 12;
+        const cx = canvas.width - size - margin + size / 2;
+        const cy = margin + size / 2;
+        const radius = size / 2 - 6;
+
+    // Рассчитываем вертикальную и горизонтальную составляющие скорости относительно горизонта планеты
+        const dist = Math.hypot(worldX, worldY);
+        const normalX = worldX / (dist || 1);
+        const normalY = worldY / (dist || 1);
+        const tangentX = -normalY;
+        const tangentY = normalX;
+
+        const vRadial = vx * normalX + vy * normalY;          // Вертикальная скорость (V↑)
+        const vTangential = vx * tangentX + vy * tangentY;    // Горизонтальная скорость (V→)
+        const totalSpeed = Math.hypot(vx, vy);
+
+        ctx.save();
+    
+        
+
+        // Рисуем прицел (перекрестие осей)
+        ctx.strokeStyle = 'rgba(0, 255, 208, 0.3)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx - radius + 5, cy); ctx.lineTo(cx + radius - 5, cy);
+        ctx.moveTo(cx, cy - radius + 5); ctx.lineTo(cx, cy + radius - 5);
+        ctx.stroke();
+
+    // Угол направления относительно горизонтальной оси экрана индикатора
+    // vTangential — ось X (вправо), vRadial — ось Y (вверх, поэтому инвертируем знак для Canvas)
+        let moveAngle = Math.atan2(-vRadial, vTangential);
+
+    // Рисуем стрелку направления полёта
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(moveAngle);
+
+        if (totalSpeed > 0.1) {
+            ctx.strokeStyle = '#00ffd0';
+            ctx.fillStyle = '#00ffd0';
+            ctx.lineWidth = 2.5;
+
+        // Линия вектора
+            const arrowLen = Math.min(radius - 12, Math.max(15, totalSpeed * 0.8));
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(arrowLen, 0);
+            ctx.stroke();
+
+        // Наконечник стрелки
+            ctx.beginPath();
+            ctx.moveTo(arrowLen + 6, 0);
+            ctx.lineTo(arrowLen - 4, -5);
+            ctx.lineTo(arrowLen - 4, 5);
+            ctx.closePath();
+            ctx.fill();
+        } else {
+        // Точка в центре при нулевой скорости
+            ctx.fillStyle = '#00ffd0';
+            ctx.beginPath();
+            ctx.arc(0, 0, 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.restore();
+
+    // Выводим цифровые значения V↑ и V→ прямо под круговым индикатором
+        ctx.font = '11px';
+        ctx.fillStyle = '#00ffd0';
+        ctx.textAlign = 'center';
+        ctx.shadowColor = 'rgba(0, 255, 208, 0.5)';
+        ctx.shadowBlur = 4;
+        ctx.fillText(`V↑: ${vRadial.toFixed(1)} m/s`, cx, cy + radius + 15);
+        ctx.fillText(`V→: ${vTangential.toFixed(1)} m/s`, cx, cy + radius + 28);
+
+        ctx.restore();
+    }
+  
+
+    
+
+    let lastTime = performance.now();
+    let accumulator = 0;
+
+    function loop(now) {
+        resizeCanvas();
+        const frameTime = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        accumulator += frameTime;
+        let steps = 0;
+        while (accumulator >= PHYSICS_DT && steps < MAX_SUBSTEPS) {
+            physicsStep(PHYSICS_DT);
+            if (!isCrashed) computeWaves();
+            accumulator -= PHYSICS_DT;
+            steps++;
+        }
+        drawWorld();
+        if (!isCrashed) drawCFD();
+        drawShip();
+        drawVectorIndicator(); // <-- Добавьте вызов нового индикатора
+
+        requestAnimationFrame(loop);
+    }
+
+    resizeCanvas();
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>
