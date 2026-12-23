@@ -46,17 +46,26 @@ FD_RF_CORE = 0.190
 FD_LAMBDA_CORE = 0.030
 FD_CUTOFF_MULT = 8.0
 
-# Hull geometry
-HULL_LENGTH = 1.53
+# Hull geometry presets: "Сигара" (default) и "Тик-так" (optional)
+HULL_PRESETS = {
+    "Сигара": {
+        "length": 2.40,
+        "r_max": 0.15,
+        "cap_start": 0.80,
+    },
+    "Тик-так": {
+        "length": 1.53,
+        "r_max": 0.22,
+        "cap_start": 0.62,
+    },
+}
+
+DEFAULT_HULL_SHAPE = "Сигара"
+
+HULL_LENGTH = HULL_PRESETS[DEFAULT_HULL_SHAPE]["length"]
 HULL_HALF_LEN = 0.5 * HULL_LENGTH
-HULL_R_MAX = 0.22
-HULL_CAP_START = 0.62
-
-#HULL_LENGTH = 2.40
-#HULL_HALF_LEN = 0.5 * HULL_LENGTH
-#HULL_R_MAX = 0.15 #(2.0 / 3.0)
-
-#HULL_CAP_START = 0.80
+HULL_R_MAX = HULL_PRESETS[DEFAULT_HULL_SHAPE]["r_max"]
+HULL_CAP_START = HULL_PRESETS[DEFAULT_HULL_SHAPE]["cap_start"]
 
 
 HULL_INIT_X = BOX_X / 2.0
@@ -75,6 +84,24 @@ DEFAULT_WAVELENGTH_HULL = 2.0 * np.pi / FISH_SPATIAL_K  # ~1.111 hull lengths
 
 MAX_AMPLITUDE = 0.25
 CURVATURE_GAIN = 24.0
+
+# PVDF-TrFE thin-film piezoelectric strain-rate & RC relaxation parameters
+PVDF_RC_TAU = 2.6          # Effective RC charge-leakage time constant (film + plasma/load)
+PVDF_VISCO_BETA = 0.18     # Viscoelastic strain-rate stiffening coefficient for PVDF-TrFE
+PVDF_RATE_REF = 0.50       # Reference curvature-charge rate |dq_eq/dt|
+
+# Enlarged cutaway ship geometry (centered in 6.0 x 3.375 domain with margins on left/right)
+CUTAWAY_HULL_LENGTH = 4.90
+CUTAWAY_HULL_HALF_LEN = 0.5 * CUTAWAY_HULL_LENGTH
+CUTAWAY_HULL_R_MAX = 0.65
+CUTAWAY_HULL_CAP_START = 0.72
+
+# Calculated amplitude gap between rigid titanium frame and flexible outer shell:
+# Max inward wave deflection across all modes is 0.22 * MAX_AMPLITUDE (= 0.055 at MAX_AMPLITUDE=0.25).
+# Adding 0.025 actuator/damping safety clearance guarantees zero collision at peak inward stroke.
+CUTAWAY_AMPLITUDE_GAP = 0.22 * MAX_AMPLITUDE + 0.025  # 0.080 world units
+CUTAWAY_TRUSS_THICKNESS = 0.042
+CUTAWAY_N_ACTUATORS = 44
 
 # Trail and LBM / field grid parameters
 TRAIL_LEN = 0.0
@@ -155,6 +182,7 @@ def enforce_exterior_hull_clearance(
     clearance: float = EXTERIOR_PARTICLE_CLEARANCE,
     update_hull_momentum: bool = True,
     disable_pitch_rotation: bool = False,
+    lock_lateral_axis: int = None,
 ):
     """
     Сплошная экранирующая оболочка: выталкивает частицы, пересекшие контур
@@ -238,12 +266,17 @@ def enforce_exterior_hull_clearance(
                 m_p = mass[app_ids]
                 r_cross_n = r_app[:, 0] * nn_app[:, 1] - r_app[:, 1] * nn_app[:, 0]
                 inv_rot = 0.0 if disable_pitch_rotation else (r_cross_n ** 2) / max(hull_inertia, 1e-6)
-                inv_eff_mass = (1.0 / m_p) + (1.0 / hull_mass) + inv_rot
+                inv_mx = 0.0 if lock_lateral_axis == 0 else (1.0 / hull_mass)
+                inv_my = 0.0 if lock_lateral_axis == 1 else (1.0 / hull_mass)
+                inv_trans = (nn_app[:, 0] ** 2) * inv_mx + (nn_app[:, 1] ** 2) * inv_my
+                inv_eff_mass = (1.0 / m_p) + inv_trans + inv_rot
                 j_imp = (1.0 + WALL_RESTITUTION) * (-vn_app) / inv_eff_mass
                 imp_vec = j_imp[:, None] * nn_app
 
                 vel[app_ids] += imp_vec / m_p[:, None]
                 hull_vel = hull_vel - np.sum(imp_vec, axis=0) / hull_mass
+                if lock_lateral_axis is not None:
+                    hull_vel[lock_lateral_axis] = 0.0
                 if not disable_pitch_rotation:
                     ang_imp = float(np.sum(-j_imp * r_cross_n))
                     hull_omega = float(hull_omega + ang_imp / max(hull_inertia, 1e-6))
@@ -450,14 +483,19 @@ def _bacterium_radius_profile(
     )
 
 
-def _reference_perimeter_length(n_samples: int = 400) -> float:
+def _reference_perimeter_length(
+    n_samples: int = 400,
+    half_len: float = HULL_HALF_LEN,
+    r_max: float = HULL_R_MAX,
+    cap_start: float = HULL_CAP_START,
+) -> float:
     u = np.linspace(0.0, 1.0, n_samples, endpoint=False)
     theta = 2.0 * np.pi * u
     s = 0.5 - 0.5 * np.cos(theta)
     x_norm = 2.0 * s - 1.0
-    r_prof = _bacterium_radius_profile(x_norm)
+    r_prof = _bacterium_radius_profile(x_norm, r_max=r_max, cap_start=cap_start)
     sign_y = np.where(np.sin(theta) >= 0.0, 1.0, -1.0)
-    x = HULL_INIT_X + x_norm * HULL_HALF_LEN
+    x = HULL_INIT_X + x_norm * half_len
     y = HULL_INIT_Y + sign_y * r_prof
     dx = np.roll(x, -1) - x
     dy = np.roll(y, -1) - y
@@ -465,6 +503,37 @@ def _reference_perimeter_length(n_samples: int = 400) -> float:
 
 
 REF_PERIMETER = _reference_perimeter_length()
+CUTAWAY_REF_PERIMETER = _reference_perimeter_length(
+    400, CUTAWAY_HULL_HALF_LEN, CUTAWAY_HULL_R_MAX, CUTAWAY_HULL_CAP_START
+)
+
+_PRESET_GEOMS = {}
+for _name, _cfg in HULL_PRESETS.items():
+    _hl = 0.5 * _cfg["length"]
+    _rm = _cfg["r_max"]
+    _cs = _cfg["cap_start"]
+    _PRESET_GEOMS[_name] = {
+        "shape_name": _name,
+        "length": _cfg["length"],
+        "half_len": _hl,
+        "r_max": _rm,
+        "cap_start": _cs,
+        "ref_perimeter": _reference_perimeter_length(400, _hl, _rm, _cs),
+    }
+
+
+def get_hull_geom(cutaway: bool = False, hull_shape: str = DEFAULT_HULL_SHAPE) -> dict:
+    if cutaway:
+        return {
+            "shape_name": "Cutaway",
+            "length": CUTAWAY_HULL_LENGTH,
+            "half_len": CUTAWAY_HULL_HALF_LEN,
+            "r_max": CUTAWAY_HULL_R_MAX,
+            "cap_start": CUTAWAY_HULL_CAP_START,
+            "ref_perimeter": CUTAWAY_REF_PERIMETER,
+        }
+    key = hull_shape if hull_shape in _PRESET_GEOMS else DEFAULT_HULL_SHAPE
+    return dict(_PRESET_GEOMS[key])
 
 
 def _mode_blend(mode) -> float:
@@ -496,7 +565,9 @@ def _evaluate_bacterium_deformation(
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
     stingray_mode: bool = False,
     peristaltic_mode: bool = False,
+    hull_length: float = HULL_LENGTH,
 ):
+    hull_half_len = 0.5 * hull_length
     sh = float(np.clip(sharpness, 0.0, 1.0))
 
     # 1. Медуза: быстрый полутакт — когда середина прогибается вверх (sin(phase) растёт около phase = 0, 2*pi...).
@@ -517,7 +588,7 @@ def _evaluate_bacterium_deformation(
     asym_phase = mode_fish * asym_phase_fish + (1.0 - mode_fish) * asym_phase_jelly
 
     s = 0.5 * (x_norm + 1.0)
-    ds_dx = 1.0 / max(HULL_LENGTH, 1e-9)
+    ds_dx = 1.0 / max(hull_length, 1e-9)
 
     amp_clamped = float(np.clip(amplitude, 0.0, MAX_AMPLITUDE))
     spatial_k = _wavelength_to_k(wavelength)
@@ -526,8 +597,8 @@ def _evaluate_bacterium_deformation(
     if peristaltic_mode:
         wave_arg = asym_phase_fish - spatial_k * s
         rad_amp = amp_clamped * 0.09
-        dg_dx = -2.0 * x_norm / max(HULL_HALF_LEN, 1e-9)
-        d2g_dx2 = -2.0 / max(HULL_HALF_LEN ** 2, 1e-9)
+        dg_dx = -2.0 * x_norm / max(hull_half_len, 1e-9)
+        d2g_dx2 = -2.0 / max(hull_half_len ** 2, 1e-9)
         sw = np.sin(wave_arg)
         cw = np.cos(wave_arg)
         dk_dx = -spatial_k * ds_dx
@@ -585,7 +656,9 @@ def _evaluate_bacterium_contour(
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
     stingray_mode: bool = False,
     peristaltic_mode: bool = False,
+    geom: dict = None,
 ):
+    g = geom if geom is not None else get_hull_geom(False)
     theta = 2.0 * np.pi * u
     s = 0.5 - 0.5 * np.cos(theta)
     x_norm = 2.0 * s - 1.0
@@ -599,11 +672,12 @@ def _evaluate_bacterium_contour(
         wavelength=wavelength,
         stingray_mode=stingray_mode,
         peristaltic_mode=peristaltic_mode,
+        hull_length=g["length"],
     )
 
-    r_prof = _bacterium_radius_profile(x_norm, r_max=HULL_R_MAX, cap_start=HULL_CAP_START)
+    r_prof = _bacterium_radius_profile(x_norm, r_max=g["r_max"], cap_start=g["cap_start"])
     side_sign = np.where(np.sin(theta) >= 0.0, 1.0, -1.0)
-    x_raw = x_norm * HULL_HALF_LEN
+    x_raw = x_norm * g["half_len"]
     y_raw = y_local_center + side_sign * np.maximum(0.0, r_prof + dr)
 
     spatial_k = _wavelength_to_k(wavelength)
@@ -617,12 +691,13 @@ def _evaluate_bacterium_contour(
 
 
 
-def generate_internal_particles_local(n_internal: int) -> np.ndarray:
+def generate_internal_particles_local(n_internal: int, geom: dict = None) -> np.ndarray:
+    g = geom if geom is not None else get_hull_geom(False)
     n_internal = max(0, int(n_internal))
     if n_internal == 0:
         return np.zeros((0, 2), dtype=float)
 
-    aspect = HULL_LENGTH / max(2.0 * HULL_R_MAX, 1e-6)
+    aspect = g["length"] / max(2.0 * g["r_max"], 1e-6)
     nx = max(4, int(np.ceil(np.sqrt(n_internal * aspect * 1.35))))
     ny = max(2, int(np.ceil(np.sqrt(n_internal / max(aspect, 0.2) * 1.35))))
 
@@ -630,14 +705,14 @@ def generate_internal_particles_local(n_internal: int) -> np.ndarray:
     ys = np.linspace(-0.82, 0.82, ny)
     gx, gy = np.meshgrid(xs, ys)
     cand_x = gx.ravel()
-    cand_y = gy.ravel() * HULL_R_MAX
+    cand_y = gy.ravel() * g["r_max"]
 
-    r_lim = _bacterium_radius_profile(cand_x, r_max=HULL_R_MAX * 0.84, cap_start=HULL_CAP_START)
+    r_lim = _bacterium_radius_profile(cand_x, r_max=g["r_max"] * 0.84, cap_start=g["cap_start"])
     valid = np.abs(cand_y) <= r_lim
     vx = cand_x[valid]
     vy = cand_y[valid]
 
-    r_local_full = np.maximum(_bacterium_radius_profile(vx), 1e-6)
+    r_local_full = np.maximum(_bacterium_radius_profile(vx, r_max=g["r_max"], cap_start=g["cap_start"]), 1e-6)
     y_frac = vy / r_local_full
 
     if len(vx) >= n_internal:
@@ -649,12 +724,12 @@ def generate_internal_particles_local(n_internal: int) -> np.ndarray:
     ys = np.linspace(-0.86, 0.86, ny * scale)
     gx, gy = np.meshgrid(xs, ys)
     cand_x = gx.ravel()
-    cand_y = gy.ravel() * HULL_R_MAX
-    r_lim = _bacterium_radius_profile(cand_x, r_max=HULL_R_MAX * 0.86, cap_start=HULL_CAP_START)
+    cand_y = gy.ravel() * g["r_max"]
+    r_lim = _bacterium_radius_profile(cand_x, r_max=g["r_max"] * 0.86, cap_start=g["cap_start"])
     valid = np.abs(cand_y) <= r_lim
     vx = cand_x[valid]
     vy = cand_y[valid]
-    r_local_full = np.maximum(_bacterium_radius_profile(vx), 1e-6)
+    r_local_full = np.maximum(_bacterium_radius_profile(vx, r_max=g["r_max"], cap_start=g["cap_start"]), 1e-6)
     y_frac = vy / r_local_full
     idx = np.linspace(0, len(vx) - 1, min(n_internal, len(vx)), dtype=int)
     return np.column_stack((vx[idx], y_frac[idx]))
@@ -715,7 +790,9 @@ def evaluate_internal_particles_world(
     length_scale: float = 1.0,
     sharpness: float = 0.0,
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    geom: dict = None,
 ) -> np.ndarray:
+    g = geom if geom is not None else get_hull_geom(False)
     if len(internal_norm) == 0:
         return np.zeros((0, 2), dtype=float)
     mode_fish = _mode_blend(mode)
@@ -726,7 +803,7 @@ def evaluate_internal_particles_world(
     x_f, y_f, _ = _evaluate_bacterium_contour(
         u_fine, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, geom=g,
     )
     cx_f = float(np.mean(x_f))
     cy_f = float(np.mean(y_f))
@@ -737,7 +814,7 @@ def evaluate_internal_particles_world(
     y_center_off, _, dr_off, _, _, _ = _evaluate_bacterium_deformation(
         x_norm, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, hull_length=g["length"],
     )
 
     eps_x = 1e-3
@@ -746,22 +823,22 @@ def evaluate_internal_particles_world(
     y_plus, _, _, _, _, _ = _evaluate_bacterium_deformation(
         x_plus, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, hull_length=g["length"],
     )
     y_minus, _, _, _, _, _ = _evaluate_bacterium_deformation(
         x_minus, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, hull_length=g["length"],
     )
-    dx_c = (x_plus - x_minus) * HULL_HALF_LEN
+    dx_c = (x_plus - x_minus) * g["half_len"]
     dy_c = y_plus - y_minus
     seg_l = np.hypot(dx_c, dy_c) + 1e-12
     nx_c = -dy_c / seg_l
     ny_c = dx_c / seg_l
 
-    r_prof = np.maximum(0.01, (_bacterium_radius_profile(x_norm, r_max=HULL_R_MAX, cap_start=HULL_CAP_START) + dr_off) * 0.78)
+    r_prof = np.maximum(0.01, (_bacterium_radius_profile(x_norm, r_max=g["r_max"], cap_start=g["cap_start"]) + dr_off) * 0.78)
     radial_offset = y_frac * r_prof
-    x_raw = x_norm * HULL_HALF_LEN + nx_c * radial_offset
+    x_raw = x_norm * g["half_len"] + nx_c * radial_offset
     y_raw = y_center_off + ny_c * radial_offset
 
     x_local = (x_raw - cx_f) * length_scale
@@ -783,7 +860,11 @@ def make_hull_nodes(
     hull_angle: float = 0.0,
     sharpness: float = 0.0,
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    geom: dict = None,
+    pvdf_state: dict = None,
+    dt_step: float = DT,
 ):
+    g = geom if geom is not None else get_hull_geom(False)
     if center_xy is None:
         center_xy = np.array([HULL_INIT_X, HULL_INIT_Y], dtype=float)
     else:
@@ -798,16 +879,35 @@ def make_hull_nodes(
     stingray_mode = _is_stingray_mode(mode)
     peristaltic_mode = _is_peristaltic_mode(mode)
     u_fine = np.linspace(0.0, 1.0, 400, endpoint=False)
-    x_f, y_f, q_f = _evaluate_bacterium_contour(
+    x_f, y_f, q_f_eq = _evaluate_bacterium_contour(
         u_fine, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, geom=g,
     )
+    if running_charges and pvdf_state is not None:
+        if "q_eq_prev" not in pvdf_state or len(pvdf_state["q_eq_prev"]) != len(q_f_eq):
+            pvdf_state["q_eq_prev"] = q_f_eq.copy()
+            pvdf_state["q_dyn"] = np.zeros_like(q_f_eq)
+        else:
+            dt_eff = max(float(dt_step), 1e-12)
+            dq_eq = q_f_eq - pvdf_state["q_eq_prev"]
+            rate = np.abs(dq_eq) / dt_eff
+            k_visco = 1.0 + PVDF_VISCO_BETA * np.log1p(rate / PVDF_RATE_REF)
+            alpha_rc = dt_eff / max(PVDF_RC_TAU, 1e-12)
+            decay = np.exp(-alpha_rc)
+            gen_factor = (1.0 - decay) / max(alpha_rc, 1e-12)
+            q_dyn = pvdf_state["q_dyn"] * decay + k_visco * dq_eq * gen_factor
+            q_dyn = np.clip(q_dyn, -1.0, 1.0)
+            pvdf_state["q_eq_prev"] = q_f_eq.copy()
+            pvdf_state["q_dyn"] = q_dyn
+        q_f = pvdf_state["q_dyn"]
+    else:
+        q_f = q_f_eq
 
     seg_dx = np.roll(x_f, -1) - x_f
     seg_dy = np.roll(y_f, -1) - y_f
     curr_len = float(np.sum(np.hypot(seg_dx, seg_dy)))
-    length_scale = REF_PERIMETER / max(curr_len, 1e-9)
+    length_scale = g["ref_perimeter"] / max(curr_len, 1e-9)
 
     cx_f = float(np.mean(x_f))
     cy_f = float(np.mean(y_f))
@@ -888,33 +988,46 @@ CFD_CMAP = LinearSegmentedColormap.from_list(
 CFD_CMAP.set_bad(color="#000000")
 
 ION_FLOW_CMAP = LinearSegmentedColormap.from_list(
-    "cosmic_ion_plasma",
+    "cosmic_ion_plasma_real",
     [
-        "#000000",
-        "#040814",
-        "#091938",
-        "#0f3a6e",
-        "#1373a8",
-        "#22b8cf",
-        "#7ef9ff",
+        (0.00, "#000000"),  # Черный космос
+        (0.12, "#29050e"),  # Едва заметное красное свечение атомарного кислорода (630 нм)
+        (0.26, "#5c112c"),  # Малиново-алый край рекомбинации азота
+        (0.42, "#2e145e"),  # Глубокий фиолетовый / индиго
+        (0.60, "#16358c"),  # Натуральный ультрамарин (линии N2+)
+        (0.80, "#3b76d6"),  # Мягкий голубой без лишней бирюзы
+        (0.93, "#a8cbff"),  # Бледно-голубое свечение высокой плотности
+        (1.00, "#f5f9ff"),  # Почти белый центр разряда
     ],
     N=256,
 )
 ION_FLOW_CMAP.set_bad(color="#000000")
 
 ION_COCOON_CMAP = LinearSegmentedColormap.from_list(
-    "ion_cocoon_plasma",
+    "ion_cocoon_plasma_real",
     [
         (0.00, "#000000"),
-        (0.20, "#030b1c"),
-        (0.42, "#0a2458"),
-        (0.65, "#087ea4"),
-        (0.85, "#22e6ff"),
-        (1.00, "#e6fbff"),
+        # Полное затухание (почти чёрный)
+        (0.12, "#2b0812"),  # Слабый тёмно-малиновый (линия H-альфа, 656 нм)
+        (0.24, "#471c13"),  # Приглушённый тёплый оранжевый шлейф
+        (0.34, "#3b3219"),  # Лёгкий пыльно-жёлтый переход
+        (0.45, "#19382c"),  # Сдержанный изумрудно-зелёный (кислород O I, 557.7 нм)
+        (0.58, "#1e1a54"),  # Переход в глубокий индиго и ультрафиолетовый край
+        (0.72, "#153ba3"),  # Насыщенный синий (основной ореол азота N2)
+        (0.85, "#1d82db"),  # Ярко-голубой (ионизированный азот/кислород)
+        (0.94, "#85ecff"),  # Светлый циан высокой энергии
+        (1.00, "#ffffff"),  # Ослепительно-белое ядро разряда
+    
+         
     ],
     N=256,
 )
 ION_COCOON_CMAP.set_bad(color="#000000")
+
+
+
+
+
 
 ION_WAVES_CMAP = LinearSegmentedColormap.from_list(
     "ion_waves_bipolar",
@@ -1313,12 +1426,16 @@ def _cfd_render_field(f, solid, vis_mode, glow_gain=1.0):
 
 # ----------------------------- Metallic Capsule Graphics -----------------------------
 
-_SHIP_SCALE = HULL_LENGTH / 9.2
 _U_SHIP = np.linspace(-1.0, 1.0, 96)
 _S_WARPED_SHIP = 0.5 * (np.tanh(1.65 * _U_SHIP) / np.tanh(1.65) + 1.0)
-SHIP_X_LOCAL = -HULL_HALF_LEN + HULL_LENGTH * _S_WARPED_SHIP
-SHIP_S = np.clip((SHIP_X_LOCAL - SHIP_X_LOCAL[0]) / max(HULL_LENGTH, 1e-9), 0.0, 1.0)
-SHIP_X_NORM = 2.0 * SHIP_S - 1.0
+
+
+def get_ship_x_local(geom: dict = None) -> np.ndarray:
+    g = geom if geom is not None else get_hull_geom(False)
+    return -g["half_len"] + g["length"] * _S_WARPED_SHIP
+
+
+SHIP_X_LOCAL = get_ship_x_local()
 
 
 def to_ship_world(pts_local: np.ndarray, center: np.ndarray, angle: float) -> np.ndarray:
@@ -1333,23 +1450,30 @@ def evaluate_capsule_local_shell(
     amplitude: float,
     sharpness: float = 0.0,
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    geom: dict = None,
 ):
     """Evaluates local geometry of the metallic capsule with outer margin covering surface dipoles."""
+    g = geom if geom is not None else get_hull_geom(False)
+    ship_x_norm = np.clip(
+        2.0 * np.clip((get_ship_x_local(g) + g["half_len"]) / max(g["length"], 1e-9), 0.0, 1.0) - 1.0,
+        -1.0,
+        1.0,
+    )
     mode_fish = _mode_blend(mode)
     stingray_mode = _is_stingray_mode(mode)
     peristaltic_mode = _is_peristaltic_mode(mode)
     y_center, _, dr, _, _, _ = _evaluate_bacterium_deformation(
-        SHIP_X_NORM, phase, float(amplitude), mode_fish, sharpness=sharpness,
+        ship_x_norm, phase, float(amplitude), mode_fish, sharpness=sharpness,
         wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode,
+        peristaltic_mode=peristaltic_mode, hull_length=g["length"],
     )
     visual_margin = SURFACE_DIPOLE_OFFSET * 0.5 + 0.012
     r_prof = np.maximum(
         0.005,
         _bacterium_radius_profile(
-            SHIP_X_NORM,
-            r_max=HULL_R_MAX + visual_margin,
-            cap_start=HULL_CAP_START,
+            ship_x_norm,
+            r_max=g["r_max"] + visual_margin,
+            cap_start=g["cap_start"],
         ) + dr,
     )
     r_prof[0] = 0.0
@@ -1368,18 +1492,20 @@ def build_metallic_capsule_layers_world(
     angle: float,
     n_layers: int = CAPSULE_LAYERS,
     power_p: float = 1.6,
+    geom: dict = None,
 ):
+    g = geom if geom is not None else get_hull_geom(False)
     t_vals = np.linspace(0.0, 0.94, n_layers)
     polys_world = []
     half_r_up = upper_local - y_center_local
     half_r_lo = y_center_local - lower_local
-    x_margin_scale = 1.0 + (SURFACE_DIPOLE_OFFSET * 0.5 + 0.012) / max(HULL_HALF_LEN, 1e-6)
+    x_margin_scale = 1.0 + (SURFACE_DIPOLE_OFFSET * 0.5 + 0.012) / max(g["half_len"], 1e-6)
 
     for t in t_vals:
         tp = t ** power_p
         scale_y = max(0.02, 1.0 - tp)
-        inset = HULL_R_MAX * tp
-        scale_x = max(0.04, (1.0 - inset / max(HULL_HALF_LEN, 1e-6)) * x_margin_scale)
+        inset = g["r_max"] * tp
+        scale_x = max(0.04, (1.0 - inset / max(g["half_len"], 1e-6)) * x_margin_scale)
 
         x_t = x_local * scale_x
         yc_t = np.interp(x_t, x_local, y_center_local)
@@ -1392,6 +1518,428 @@ def build_metallic_capsule_layers_world(
         ])
         polys_world.append(to_ship_world(poly_l, center, angle))
     return polys_world
+
+
+# ============================================================
+# CUTAWAY INTERNAL SHIP STRUCTURE (GEOMETRY & VECTOR ARTISTS)
+# ============================================================
+
+def _make_rounded_rect_local(x0: float, y0: float, x1: float, y1: float, r: float, n_arc: int = 8) -> np.ndarray:
+    r = min(r, 0.45 * (x1 - x0), 0.45 * (y1 - y0))
+    pts = []
+    for cx, cy, a0, a1 in [
+        (x1 - r, y1 - r, 0.0, 0.5 * np.pi),
+        (x0 + r, y1 - r, 0.5 * np.pi, np.pi),
+        (x0 + r, y0 + r, np.pi, 1.5 * np.pi),
+        (x1 - r, y0 + r, 1.5 * np.pi, 2.0 * np.pi),
+    ]:
+        ang = np.linspace(a0, a1, n_arc)
+        pts.append(np.column_stack([cx + r * np.cos(ang), cy + r * np.sin(ang)]))
+    return np.vstack(pts)
+
+
+def _make_circle_local(cx: float, cy: float, r: float, n_pts: int = 28) -> np.ndarray:
+    ang = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
+    return np.column_stack([cx + r * np.cos(ang), cy + r * np.sin(ang)])
+
+
+def _make_rect_local(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=float)
+
+
+def _frame_y_at_x(x_val: np.ndarray, half_len: float, r_max: float, cap_start: float) -> np.ndarray:
+    x_norm = np.clip(x_val / max(half_len, 1e-9), -1.0, 1.0)
+    return _bacterium_radius_profile(x_norm, r_max=r_max, cap_start=cap_start)
+
+
+def _evaluate_cutaway_perimeter_points(
+    n_pts: int,
+    half_len: float,
+    r_max: float,
+    cap_start: float,
+    mode=None,
+    phase: float = 0.0,
+    amplitude: float = 0.0,
+    sharpness: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    deform: bool = False,
+) -> np.ndarray:
+    theta = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
+    s = 0.5 - 0.5 * np.cos(theta)
+    x_norm = 2.0 * s - 1.0
+    r_prof = _bacterium_radius_profile(x_norm, r_max=r_max, cap_start=cap_start)
+    side_sign = np.where(np.sin(theta) >= 0.0, 1.0, -1.0)
+    if deform and mode is not None:
+        mode_fish = _mode_blend(mode)
+        stingray_mode = _is_stingray_mode(mode)
+        peristaltic_mode = _is_peristaltic_mode(mode)
+        y_c, _, dr, _, _, _ = _evaluate_bacterium_deformation(
+            x_norm, phase, float(amplitude), mode_fish,
+            sharpness=sharpness, wavelength=wavelength,
+            stingray_mode=stingray_mode, peristaltic_mode=peristaltic_mode,
+            hull_length=2.0 * half_len,
+        )
+        y = y_c + side_sign * np.maximum(0.005, r_prof + dr)
+    else:
+        y = side_sign * r_prof
+    x = x_norm * half_len
+    return np.column_stack([x, y])
+
+
+def build_cutaway_ship_artists(ax, visible: bool = False):
+    """Creates all matplotlib artists for the internal cutaway ship view."""
+    artists = {
+        "static_polys": [],    # list of (Patch, local_pts)
+        "static_lines": [],    # list of (Line2D, local_pts)
+        "skin_outer_poly": None,
+        "skin_inner_poly": None,
+        "actuator_rods": [],   # list of Line2D
+        "actuator_stators": [],# list of Line2D
+        "actuator_pads": None, # scatter for skin attachment pads
+        "reactor_core_glow": None,
+        "reactor_core_inner": None,
+    }
+
+    def add_poly(local_pts, facecolor, edgecolor="none", linewidth=0.0, alpha=1.0, zorder=5):
+        p = Polygon(
+            np.zeros_like(local_pts), closed=True,
+            facecolor=facecolor, edgecolor=edgecolor, linewidth=linewidth,
+            alpha=alpha, zorder=zorder, visible=visible,
+        )
+        ax.add_patch(p)
+        artists["static_polys"].append((p, np.asarray(local_pts, dtype=float)))
+        return p
+
+    def add_line(local_pts, color, linewidth=1.2, alpha=1.0, zorder=6, linestyle="-"):
+        ln, = ax.plot(
+            [], [], color=color, linewidth=linewidth, alpha=alpha,
+            linestyle=linestyle, zorder=zorder, visible=visible,
+        )
+        artists["static_lines"].append((ln, np.asarray(local_pts, dtype=float)))
+        return ln
+
+    # 1. Outer flexible skin (drawn dynamically in update)
+    artists["skin_outer_poly"] = Polygon(
+        np.zeros((10, 2)), closed=True,
+        facecolor="#131c26", edgecolor="#e2e8f0", linewidth=2.2,
+        alpha=1.0, zorder=4.0, visible=visible,
+    )
+    ax.add_patch(artists["skin_outer_poly"])
+
+    artists["skin_inner_poly"] = Polygon(
+        np.zeros((10, 2)), closed=True,
+        facecolor="#0d141d", edgecolor="#64748b", linewidth=1.0,
+        alpha=1.0, zorder=4.1, visible=visible,
+    )
+    ax.add_patch(artists["skin_inner_poly"])
+
+    # 2. Rigid internal titanium geodesic frame (inset by CUTAWAY_AMPLITUDE_GAP)
+    f_hl = CUTAWAY_HULL_HALF_LEN - CUTAWAY_AMPLITUDE_GAP     # 2.370
+    f_rmax = CUTAWAY_HULL_R_MAX - CUTAWAY_AMPLITUDE_GAP       # 0.570
+    f_cap = CUTAWAY_HULL_CAP_START                            # 0.72
+    i_hl = f_hl - CUTAWAY_TRUSS_THICKNESS                     # 2.328
+    i_rmax = f_rmax - CUTAWAY_TRUSS_THICKNESS                 # 0.528
+
+    frame_outer_pts = _evaluate_cutaway_perimeter_points(160, f_hl, f_rmax, f_cap, deform=False)
+    frame_inner_pts = _evaluate_cutaway_perimeter_points(160, i_hl, i_rmax, f_cap, deform=False)
+
+    # Frame dark structural ring & inner cavity
+    add_poly(frame_outer_pts, facecolor="#2c3846", edgecolor="#7e8e9f", linewidth=1.3, alpha=0.96, zorder=4.5)
+    add_poly(frame_inner_pts, facecolor="#161f2b", edgecolor="#94a3b8", linewidth=1.1, alpha=0.98, zorder=4.6)
+
+    # Geodesic / Warren truss diagonals between outer and inner frame chords
+    n_truss = 76
+    t_outer = _evaluate_cutaway_perimeter_points(n_truss, f_hl, f_rmax, f_cap, deform=False)
+    t_inner = _evaluate_cutaway_perimeter_points(n_truss, i_hl, i_rmax, f_cap, deform=False)
+    truss_pts = []
+    for k in range(n_truss):
+        truss_pts.append(t_outer[k])
+        truss_pts.append(t_inner[(k + 1) % n_truss])
+    truss_pts.append(t_outer[0])
+    add_line(np.array(truss_pts), color="#58687a", linewidth=0.95, alpha=0.9, zorder=4.7)
+
+    # 3. Structural Bulkheads & Main Horizontal Deck
+    bulk_x = 1.66
+    y_bulk = float(_frame_y_at_x(np.array([bulk_x]), i_hl, i_rmax, f_cap)[0])
+    add_line([[-bulk_x, -y_bulk], [-bulk_x, y_bulk]], color="#7a8a9c", linewidth=2.2, zorder=5.5)
+    add_line([[bulk_x, -y_bulk], [bulk_x, y_bulk]], color="#7a8a9c", linewidth=2.2, zorder=5.5)
+
+    # Main horizontal deck separating large light-gas bay (top) from lower engineering/cargo/capsule bays
+    y_deck = -0.12
+    add_line([[-bulk_x, y_deck], [bulk_x, y_deck]], color="#8596a8", linewidth=2.2, zorder=5.5)
+
+    # 4. Segmented Light-Gas Ballonets (8 large compartments occupying >60% of central volume)
+    n_ballonets = 8
+    bx_edges = np.linspace(-1.63, 1.63, n_ballonets + 1)
+    for b_idx in range(n_ballonets):
+        bx0 = bx_edges[b_idx] + 0.014
+        bx1 = bx_edges[b_idx + 1] - 0.014
+        bx_mid = 0.5 * (bx0 + bx1)
+        y_top_lim = float(min(_frame_y_at_x(np.array([bx0]), i_hl, i_rmax, f_cap)[0],
+                              _frame_y_at_x(np.array([bx1]), i_hl, i_rmax, f_cap)[0])) - 0.018
+        by0 = y_deck + 0.025
+        by1 = y_top_lim
+        # Main gas cell body (silvery-ice blue airship membrane)
+        cell_pts = _make_rounded_rect_local(bx0, by0, bx1, by1, r=0.13, n_arc=8)
+        add_poly(cell_pts, facecolor="#9cb3c9", edgecolor="#607890", linewidth=1.0, alpha=0.92, zorder=4.9)
+        # Upper metallic sheen highlight
+        hi_pts = _make_rounded_rect_local(bx0 + 0.026, by0 + 0.22 * (by1 - by0), bx1 - 0.026, by1 - 0.02, r=0.09, n_arc=6)
+        add_poly(hi_pts, facecolor="#d6e4f0", edgecolor="none", alpha=0.55, zorder=5.0)
+        # Vertical structural restraint strap
+        add_line([[bx_mid, by0], [bx_mid, by1]], color="#4d6175", linewidth=0.85, alpha=0.75, zorder=5.1)
+
+    # 5. Symmetrical End Compartments (|x| in [1.66, 2.328], filling full curved frame top-to-bottom & tip)
+    def _clip_box_to_frame(x_a: float, y_a: float, x_b: float, y_b: float, side_sign: float, inset: float = 0.008) -> np.ndarray:
+        xs_pos = np.linspace(min(x_a, x_b), max(x_a, x_b), 28)
+        y_lim = np.maximum(0.0, _frame_y_at_x(xs_pos, i_hl, i_rmax, f_cap) - inset)
+        y_top = np.minimum(max(y_a, y_b), y_lim)
+        y_bot = np.maximum(min(y_a, y_b), -y_lim)
+        valid = y_top > y_bot + 1e-3
+        if np.sum(valid) < 2:
+            return np.zeros((0, 2), dtype=float)
+        xv = xs_pos[valid] * side_sign
+        yt = y_top[valid]
+        yb = y_bot[valid]
+        poly = np.vstack([
+            np.column_stack([xv, yt]),
+            np.column_stack([xv[::-1], yb[::-1]]),
+        ])
+        if side_sign < 0:
+            poly = poly[::-1]
+        return poly
+
+    for side in (-1.0, 1.0):
+        # Varied compartment definitions: (x0, y0, x1, y1, bg_color, glow_color, glow_edge, glow_alpha, kind)
+        end_rooms = [
+            # Top deck: inner living quarters (warm) + outer curved greenhouse/orangery (green)
+            (1.665, 0.135, 1.965, 0.530, "#24303e", "#d99b26", "#fde68a", 0.38, "living"),
+            (1.970, 0.135, 2.325, 0.530, "#172b24", "#22c55e", "#86efac", 0.36, "greenhouse"),
+            # Middle deck: inner mess/living (warm) + outer tip pilot bridge (dark with blue instrument glow)
+            (1.665, -0.135, 1.915, 0.130, "#24303e", "#d99b26", "#fde68a", 0.35, "living"),
+            (1.920, -0.135, 2.325, 0.130, "#09111c", "#0ea5e9", "#38bdf8", 0.85, "bridge"),
+            # Bottom deck: inner living quarters (warm) + outer curved utility/crew bay (warm dim)
+            (1.665, -0.530, 2.005, -0.140, "#24303e", "#d99b26", "#fde68a", 0.36, "living"),
+            (2.010, -0.530, 2.325, -0.140, "#1f2a37", "#b47820", "#fcd34d", 0.28, "living"),
+        ]
+        for rx0, ry0, rx1, ry1, bg_c, gl_c, gl_edge, gl_a, kind in end_rooms:
+            room_poly = _clip_box_to_frame(rx0, ry0, rx1, ry1, side, inset=0.010)
+            if len(room_poly) < 3:
+                continue
+            add_poly(room_poly, facecolor=bg_c, edgecolor="#64748b", linewidth=1.0, alpha=0.98, zorder=5.0)
+
+            inner_poly = _clip_box_to_frame(rx0 + 0.022, ry0 + 0.022, rx1 - 0.022, ry1 - 0.022, side, inset=0.032)
+            if kind == "bridge":
+                # Dark pilot bridge with glowing blue instrument consoles & HUD strip
+                if len(inner_poly) >= 3:
+                    add_poly(inner_poly, facecolor="#0b1626", edgecolor="#1e3a5f", linewidth=0.7, alpha=0.95, zorder=5.1)
+                console_poly = _clip_box_to_frame(2.04, -0.055, 2.24, 0.055, side, inset=0.045)
+                if len(console_poly) >= 3:
+                    add_poly(console_poly, facecolor="#0284c7", edgecolor="#7dd3fc", linewidth=0.8, alpha=0.72, zorder=5.2)
+                add_line(
+                    [[side * 1.96, -0.07], [side * 1.96, 0.07]],
+                    color="#38bdf8", linewidth=1.8, alpha=0.9, zorder=5.3,
+                )
+            elif kind == "greenhouse":
+                # Botanical greenhouse (soft green light + hydroponic plant trays)
+                if len(inner_poly) >= 3:
+                    add_poly(inner_poly, facecolor=gl_c, edgecolor=gl_edge, linewidth=0.6, alpha=gl_a, zorder=5.1)
+                for gy_tray in (0.21, 0.30):
+                    tray_poly = _clip_box_to_frame(2.00, gy_tray - 0.012, 2.20, gy_tray + 0.012, side, inset=0.045)
+                    if len(tray_poly) >= 3:
+                        add_poly(tray_poly, facecolor="#4ade80", edgecolor="none", alpha=0.75, zorder=5.2)
+            else:
+                # Warm illuminated living quarters
+                if len(inner_poly) >= 3:
+                    add_poly(inner_poly, facecolor=gl_c, edgecolor=gl_edge, linewidth=0.5, alpha=gl_a, zorder=5.1)
+
+    # 6. Central Engineering Core: Aneutronic p-11B Reactor + High-Voltage Capacitor Banks
+    # Reactor chamber (center, upper half of lower bay)
+    add_poly(_make_rounded_rect_local(-0.27, -0.275, 0.27, -0.155, r=0.04), facecolor="#3c4a59", edgecolor="#94a3b8", linewidth=1.1, zorder=5.3)
+    # Toroidal magnetic coils along reactor
+    for rx in np.linspace(-0.22, 0.22, 7):
+        add_poly(_make_rect_local(rx - 0.012, -0.285, rx + 0.012, -0.145), facecolor="#b4692e", edgecolor="#e09f5a", linewidth=0.5, zorder=5.4)
+
+    # Pulsing plasma core (updated dynamically in update)
+    core_glow_pts = _make_rounded_rect_local(-0.18, -0.245, 0.18, -0.185, r=0.025)
+    artists["reactor_core_glow"] = Polygon(
+        np.zeros_like(core_glow_pts), closed=True,
+        facecolor="#f97316", edgecolor="none", alpha=0.75, zorder=5.5, visible=visible,
+    )
+    ax.add_patch(artists["reactor_core_glow"])
+    artists["static_polys"].append((artists["reactor_core_glow"], core_glow_pts))
+
+    core_in_pts = _make_rounded_rect_local(-0.12, -0.230, 0.12, -0.200, r=0.012)
+    artists["reactor_core_inner"] = Polygon(
+        np.zeros_like(core_in_pts), closed=True,
+        facecolor="#fef08a", edgecolor="none", alpha=0.95, zorder=5.6, visible=visible,
+    )
+    ax.add_patch(artists["reactor_core_inner"])
+    artists["static_polys"].append((artists["reactor_core_inner"], core_in_pts))
+
+    # Flanking High-Voltage Capacitor Banks & Copper Power Busbars
+    for side in (-1.0, 1.0):
+        bx0, bx1 = sorted([side * 0.29, side * 0.37])
+        add_poly(_make_rect_local(bx0, -0.285, bx1, -0.145), facecolor="#435364", edgecolor="#94a3b8", linewidth=0.8, zorder=5.3)
+        # Copper power conduit running symmetrically outward to the new bulkhead
+        cx0, cx1 = sorted([side * 0.37, side * 1.64])
+        add_line([[cx0, -0.195], [cx1, -0.195]], color="#c97a3a", linewidth=2.0, alpha=0.92, zorder=5.4)
+        add_line([[cx0, -0.235], [cx1, -0.235]], color="#7aa2c4", linewidth=1.4, alpha=0.85, zorder=5.4)
+
+    # 7. Central Cargo Bay (directly below reactor)
+    add_poly(_make_rect_local(-0.34, -0.50, 0.34, -0.305), facecolor="#1c2633", edgecolor="#7a8a9c", linewidth=1.2, zorder=5.1)
+    # Overhead gantry crane beam
+    add_line([[-0.32, -0.325], [0.32, -0.325]], color="#cbd5e1", linewidth=1.6, zorder=5.3)
+    # Cargo containers
+    add_poly(_make_rect_local(-0.27, -0.49, -0.11, -0.39), facecolor="#4b5e73", edgecolor="#94a3b8", linewidth=0.7, zorder=5.2)
+    add_poly(_make_rect_local(-0.08, -0.49, 0.09, -0.37), facecolor="#8c5a2b", edgecolor="#d49b63", linewidth=0.7, zorder=5.2)
+    add_poly(_make_rect_local(0.12, -0.49, 0.27, -0.40), facecolor="#58697a", edgecolor="#94a3b8", linewidth=0.7, zorder=5.2)
+    # Bottom cargo hatch outline
+    add_line([[-0.22, -0.515], [0.22, -0.515]], color="#cbd5e1", linewidth=2.0, zorder=5.5)
+
+    # 8. Flanking Spherical Capsule Bays (symmetrical left & right of cargo bay, pure ideal spheres)
+    for side in (-1.0, 1.0):
+        bay_x0, bay_x1 = sorted([side * 0.38, side * 0.85])
+        add_poly(_make_rect_local(bay_x0, -0.50, bay_x1, -0.295), facecolor="#1a2430", edgecolor="#6c7d90", linewidth=1.0, zorder=5.1)
+        for cap_cx in (side * 0.51, side * 0.72):
+            cap_cy = -0.402
+            cap_r = 0.072
+            # Pure ideal metallic sphere (no equatorial stripe, no blue dot)
+            add_poly(_make_circle_local(cap_cx, cap_cy, cap_r), facecolor="#7d91a6", edgecolor="#cbd5e1", linewidth=0.9, zorder=5.3)
+            # Soft spherical specular highlight
+            add_poly(_make_circle_local(cap_cx - 0.018, cap_cy + 0.018, cap_r * 0.42), facecolor="#dce6f0", edgecolor="none", alpha=0.60, zorder=5.4)
+            # Drop hatch cradle below capsule
+            add_line([[cap_cx - 0.06, -0.505], [cap_cx + 0.06, -0.505]], color="#94a3b8", linewidth=1.5, zorder=5.4)
+
+    # 9. Outer Symmetrical Compressors/Thermal Units (near capsules) & High-Pressure Tanks (near living quarters)
+    for side in (-1.0, 1.0):
+        # Compressor & gas liquefaction unit (near capsules)
+        cx0, cx1 = sorted([side * 0.88, side * 1.05])
+        add_poly(_make_rect_local(cx0, -0.48, cx1, -0.28), facecolor="#445464", edgecolor="#8a9bae", linewidth=0.8, zorder=5.2)
+        px = side * 0.965
+        add_line([[px, -0.28], [px, y_deck + 0.025]], color="#94a3b8", linewidth=1.5, zorder=5.4)
+
+        # Auxiliary thermal heat-exchanger & cryo-pump module (next to compressor)
+        ax0, ax1 = sorted([side * 1.07, side * 1.25])
+        add_poly(_make_rect_local(ax0, -0.49, ax1, -0.275), facecolor="#334252", edgecolor="#7e8e9f", linewidth=0.8, zorder=5.2)
+        for fy in (-0.43, -0.38, -0.33):
+            add_line([[ax0 + 0.02, fy], [ax1 - 0.02, fy]], color="#c97a3a", linewidth=1.2, alpha=0.85, zorder=5.3)
+        mx = side * 1.16
+        add_line([[mx, -0.275], [mx, y_deck + 0.025]], color="#7aa2c4", linewidth=1.3, zorder=5.4)
+
+        # Stack of 3 horizontal high-pressure balancing tanks (shifted outward toward living quarters)
+        tx0, tx1 = sorted([side * 1.27, side * 1.63])
+        for ty in (-0.455, -0.385, -0.315):
+            add_poly(_make_rounded_rect_local(tx0, ty - 0.026, tx1, ty + 0.026, r=0.024), facecolor="#6f8398", edgecolor="#b8c8d8", linewidth=0.7, zorder=5.2)
+            add_line([[tx0 + 0.03, ty + 0.010], [tx1 - 0.03, ty + 0.010]], color="#e2e8f0", linewidth=0.9, alpha=0.7, zorder=5.3)
+
+    # 10. Dynamic Perimeter VCM Actuators (connecting rigid frame to flexing outer skin)
+    for _ in range(CUTAWAY_N_ACTUATORS):
+        stator_ln, = ax.plot([], [], color="#c97a3a", linewidth=3.2, solid_capstyle="butt", zorder=6.0, visible=visible)
+        rod_ln, = ax.plot([], [], color="#e2e8f0", linewidth=1.4, solid_capstyle="round", zorder=6.1, visible=visible)
+        artists["actuator_stators"].append(stator_ln)
+        artists["actuator_rods"].append(rod_ln)
+
+    artists["actuator_pads"] = ax.scatter([], [], s=14, c="#cbd5e1", edgecolors="#334155", linewidths=0.5, zorder=6.2, visible=visible)
+    return artists
+
+
+def update_cutaway_ship_artists(
+    artists: dict,
+    visible: bool,
+    mode,
+    phase: float,
+    amplitude: float,
+    center: np.ndarray,
+    angle: float,
+    sharpness: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+):
+    if not visible:
+        for p, _ in artists["static_polys"]:
+            p.set_visible(False)
+        for ln, _ in artists["static_lines"]:
+            ln.set_visible(False)
+        artists["skin_outer_poly"].set_visible(False)
+        artists["skin_inner_poly"].set_visible(False)
+        for ln in artists["actuator_stators"]:
+            ln.set_visible(False)
+        for ln in artists["actuator_rods"]:
+            ln.set_visible(False)
+        artists["actuator_pads"].set_visible(False)
+        return []
+
+    # 1. Update all rigid internal polygons & lines
+    for p, loc_pts in artists["static_polys"]:
+        p.set_xy(to_ship_world(loc_pts, center, angle))
+        p.set_visible(True)
+    for ln, loc_pts in artists["static_lines"]:
+        w_pts = to_ship_world(loc_pts, center, angle)
+        ln.set_data(w_pts[:, 0], w_pts[:, 1])
+        ln.set_visible(True)
+
+    # Subtle reactor core pulse with wave phase
+    pulse = 0.55 + 0.40 * (0.5 + 0.5 * np.sin(2.0 * phase))
+    artists["reactor_core_glow"].set_alpha(float(pulse))
+
+    # 2. Update flexing outer metallic skin
+    visual_margin = SURFACE_DIPOLE_OFFSET * 0.5 + 0.012
+    skin_r_outer = CUTAWAY_HULL_R_MAX + visual_margin
+    skin_r_inner = skin_r_outer - 0.018
+    skin_outer_l = _evaluate_cutaway_perimeter_points(
+        180, CUTAWAY_HULL_HALF_LEN, skin_r_outer, CUTAWAY_HULL_CAP_START,
+        mode=mode, phase=phase, amplitude=amplitude,
+        sharpness=sharpness, wavelength=wavelength, deform=True,
+    )
+    skin_inner_l = _evaluate_cutaway_perimeter_points(
+        180, CUTAWAY_HULL_HALF_LEN - 0.018, skin_r_inner, CUTAWAY_HULL_CAP_START,
+        mode=mode, phase=phase, amplitude=amplitude,
+        sharpness=sharpness, wavelength=wavelength, deform=True,
+    )
+    artists["skin_outer_poly"].set_xy(to_ship_world(skin_outer_l, center, angle))
+    artists["skin_outer_poly"].set_visible(True)
+    artists["skin_inner_poly"].set_xy(to_ship_world(skin_inner_l, center, angle))
+    artists["skin_inner_poly"].set_visible(True)
+
+    # 3. Update perimeter VCM actuators bridging rigid frame -> flexing skin
+    f_hl = CUTAWAY_HULL_HALF_LEN - CUTAWAY_AMPLITUDE_GAP
+    f_rmax = CUTAWAY_HULL_R_MAX - CUTAWAY_AMPLITUDE_GAP
+    p_frame_l = _evaluate_cutaway_perimeter_points(
+        CUTAWAY_N_ACTUATORS, f_hl, f_rmax, CUTAWAY_HULL_CAP_START, deform=False
+    )
+    p_skin_l = _evaluate_cutaway_perimeter_points(
+        CUTAWAY_N_ACTUATORS, CUTAWAY_HULL_HALF_LEN - 0.016, skin_r_inner, CUTAWAY_HULL_CAP_START,
+        mode=mode, phase=phase, amplitude=amplitude,
+        sharpness=sharpness, wavelength=wavelength, deform=True,
+    )
+    p_frame_w = to_ship_world(p_frame_l, center, angle)
+    p_skin_w = to_ship_world(p_skin_l, center, angle)
+
+    for k in range(CUTAWAY_N_ACTUATORS):
+        pf = p_frame_w[k]
+        ps = p_skin_w[k]
+        vec = ps - pf
+        dist = float(np.hypot(vec[0], vec[1]))
+        if dist > 1e-6:
+            u_vec = vec / dist
+            stator_end = pf + u_vec * min(0.028, 0.42 * dist)
+        else:
+            stator_end = pf
+        artists["actuator_stators"][k].set_data([pf[0], stator_end[0]], [pf[1], stator_end[1]])
+        artists["actuator_stators"][k].set_visible(True)
+        artists["actuator_rods"][k].set_data([stator_end[0], ps[0]], [stator_end[1], ps[1]])
+        artists["actuator_rods"][k].set_visible(True)
+
+    artists["actuator_pads"].set_offsets(p_skin_w)
+    artists["actuator_pads"].set_visible(True)
+
+    changed = (
+        [artists["skin_outer_poly"], artists["skin_inner_poly"], artists["actuator_pads"]]
+        + [p for p, _ in artists["static_polys"]]
+        + [ln for ln, _ in artists["static_lines"]]
+        + artists["actuator_stators"]
+        + artists["actuator_rods"]
+    )
+    return changed
 
 
 
@@ -1413,8 +1961,8 @@ def initialize_medium(
     total = 2 * n
 
     # 1. Стратифицированная случайная расстановка (естественный вид без больших пустот)
-    nx = max(2, int(np.ceil(np.sqrt(total * 1.25 * (BOX_X / BOX_Y)))))
-    ny = max(2, int(np.ceil((total * 1.25) / nx)))
+    nx = max(2, int(np.ceil(np.sqrt(total * 2.2 * (BOX_X / BOX_Y)))))
+    ny = max(2, int(np.ceil((total * 2.2) / nx)))
     dx, dy = BOX_X / nx, BOX_Y / ny
     gx, gy = np.meshgrid(np.arange(nx), np.arange(ny))
 
@@ -1484,9 +2032,14 @@ def run_simulation(
     disable_pitch_rotation: bool = False,
     sharpness: float = 0.0,
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    show_internal_cutaway: bool = False,
+    hull_shape: str = DEFAULT_HULL_SHAPE,
 ):
     """Integrates the coupled 'medium + ship/bacterium' trajectory."""
+    hull_geom = get_hull_geom(bool(show_internal_cutaway), hull_shape=hull_shape)
     no_pitch = bool(disable_pitch_rotation)
+    # Lateral axis: horizontal (X=0) for jellyfish, vertical (Y=1) for all other modes
+    lock_lateral_axis = (0 if _mode_blend(mode) < 0.5 else 1) if no_pitch else None
     amplitude = float(np.clip(amplitude, 0.0, MAX_AMPLITUDE))
     wavelength = float(np.clip(wavelength, 0.25, 2.0))
     n_hull_nodes = max(0, int(round(HULL_NODES_BASE * float(surface_density))))
@@ -1509,14 +2062,14 @@ def run_simulation(
     spawn_rng = np.random.default_rng(int(seed) + 555)
 
     n_internal_particles = max(0, int(round(INTERNAL_PARTICLES_BASE * float(body_mass_scale))))
-    internal_norm = generate_internal_particles_local(n_internal_particles)
+    internal_norm = generate_internal_particles_local(n_internal_particles, geom=hull_geom)
 
     shell_mass = float(n_hull_nodes) * (PARTICLE_MASS + ELECTRON_MASS) * HULL_MASS_MULTIPLIER
     internal_mass = float(n_internal_particles) * PARTICLE_MASS
     hull_mass = shell_mass + internal_mass
         # --- РАЗДЕЛЕНИЕ СТАРТОВОЙ ПОЗИЦИИ ДЛЯ ПРОДУВКИ И СВОБОДНОГО ПОЛЁТА ---
-    if is_wind_tunnel:
-        # В аэродинамической трубе любой режим (Рыба или Медуза) строго по центру
+    if bool(show_internal_cutaway) or is_wind_tunnel:
+        # В режиме внутреннего разреза и в аэродинамической трубе корабль строго по центру
         init_x = HULL_INIT_X
         init_y = HULL_INIT_Y
     else:
@@ -1524,7 +2077,7 @@ def run_simulation(
         if _mode_blend(mode) >= 0.5:
             # Рыба плывёт влево: ставим у правого края с безопасным отступом от хвоста
             margin_x = 0.25
-            init_x = BOX_X - HULL_HALF_LEN - margin_x
+            init_x = BOX_X - hull_geom["half_len"] - margin_x
             init_y = HULL_INIT_Y
         else:
             # Медуза остаётся строго по центру
@@ -1542,12 +2095,16 @@ def run_simulation(
     phase = 0.0
     surf_weight = 1.0 if n_hull_nodes > 0 else 0.0
 
+    pvdf_state = {} if use_running else None
     collision_nodes = max(n_hull_nodes, 140)
     hull_pos0, hull_ions0, _, _, _, _ = make_hull_nodes(
         mode, phase, float(amplitude), collision_nodes,
         running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
         sharpness=float(sharpness),
         wavelength=wavelength,
+        geom=hull_geom,
+        pvdf_state=pvdf_state,
+        dt_step=DT,
     )
     prev_geom_local = rotate_2d(minimum_image(hull_pos0 - hull_center[None, :]), -hull_angle)
 
@@ -1581,6 +2138,7 @@ def run_simulation(
                     running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
                     sharpness=float(sharpness),
                     wavelength=wavelength,
+                    geom=hull_geom,
                 )
 
         phase += 2.0 * np.pi * float(frequency) * DT
@@ -1591,6 +2149,9 @@ def run_simulation(
             running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
             sharpness=float(sharpness),
             wavelength=wavelength,
+            geom=hull_geom,
+            pvdf_state=pvdf_state,
+            dt_step=DT,
         )
         if n_hull_nodes > 0:
             base_hull_local = rotate_2d(hull_pos - hull_center[None, :], -hull_angle)
@@ -1606,6 +2167,7 @@ def run_simulation(
                 running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
                 sharpness=float(sharpness),
                 wavelength=wavelength,
+                geom=hull_geom,
             )[0]
             curr_geom_local = rotate_2d(minimum_image(geom_hull_pos - hull_center[None, :]), -hull_angle)
 
@@ -1617,6 +2179,7 @@ def run_simulation(
             internal_norm, mode, phase, float(amplitude), hull_center, hull_angle, len_scale,
             sharpness=float(sharpness),
             wavelength=wavelength,
+            geom=hull_geom,
         )
         hull_inertia = _compute_hull_moment_of_inertia(
             geom_hull_pos, hull_center, shell_mass, internal_world, internal_mass
@@ -1631,6 +2194,8 @@ def run_simulation(
             )
             force += f_surf
             hull_force = f_react
+            if lock_lateral_axis is not None:
+                hull_force[lock_lateral_axis] = 0.0
             hull_torque = 0.0 if no_pitch else t_react
 
         # B -> A -> O -> A (интегратор BAOAB)
@@ -1690,7 +2255,11 @@ def run_simulation(
                 hull_angle = 0.0
         elif hull_mass > 1e-12:
             hull_vel += 0.5 * (hull_force / hull_mass) * DT
+            if lock_lateral_axis is not None:
+                hull_vel[lock_lateral_axis] = 0.0
             hull_center = (hull_center + hull_vel * DT) % np.array([BOX_X, BOX_Y])
+            if lock_lateral_axis is not None:
+                hull_center[lock_lateral_axis] = init_x if lock_lateral_axis == 0 else init_y
             if no_pitch:
                 hull_omega = 0.0
                 hull_angle = 0.0
@@ -1719,6 +2288,7 @@ def run_simulation(
             clearance=EXTERIOR_PARTICLE_CLEARANCE,
             update_hull_momentum=(not is_wind_tunnel),
             disable_pitch_rotation=no_pitch,
+            lock_lateral_axis=lock_lateral_axis,
         )
         if is_wind_tunnel:
             hull_vel = np.zeros(2, dtype=float)
@@ -1726,6 +2296,8 @@ def run_simulation(
         if no_pitch:
             hull_angle = 0.0
             hull_omega = 0.0
+            if lock_lateral_axis is not None:
+                hull_vel[lock_lateral_axis] = 0.0
 
         # Вторая половина шага сил (используем уже повёрнутые hull_ions / hull_elecs)
         force2 = pairwise_medium_forces(pos, charge, species)
@@ -1737,6 +2309,8 @@ def run_simulation(
             )
             force2 += f_surf2
             hull_force2 = f_react2
+            if lock_lateral_axis is not None:
+                hull_force2[lock_lateral_axis] = 0.0
             hull_torque2 = 0.0 if no_pitch else t_react2
 
         vel += 0.5 * (force2 / mass[:, None]) * DT
@@ -1746,13 +2320,15 @@ def run_simulation(
             hull_omega = 0.0
         elif hull_mass > 1e-12:
             hull_vel += 0.5 * (hull_force2 / hull_mass) * DT
+            if lock_lateral_axis is not None:
+                hull_vel[lock_lateral_axis] = 0.0
             if no_pitch:
                 hull_omega = 0.0
                 hull_angle = 0.0
             else:
                 internal_world = evaluate_internal_particles_world(
                     internal_norm, mode, phase, float(amplitude), hull_center, hull_angle, len_scale,
-                    sharpness=float(sharpness), wavelength=wavelength,
+                    sharpness=float(sharpness), wavelength=wavelength, geom=hull_geom,
                 )
                 hull_inertia2 = _compute_hull_moment_of_inertia(
                     geom_hull_pos, hull_center, shell_mass, internal_world, internal_mass
@@ -1786,6 +2362,7 @@ def run_simulation(
                 clearance=EXTERIOR_PARTICLE_CLEARANCE,
                 update_hull_momentum=(not is_wind_tunnel),
                 disable_pitch_rotation=no_pitch,
+                lock_lateral_axis=lock_lateral_axis,
             )
             if is_wind_tunnel:
                 hull_vel = np.zeros(2, dtype=float)
@@ -1793,10 +2370,12 @@ def run_simulation(
             if no_pitch:
                 hull_angle = 0.0
                 hull_omega = 0.0
+                if lock_lateral_axis is not None:
+                    hull_vel[lock_lateral_axis] = 0.0
 
             internal_world = evaluate_internal_particles_world(
                 internal_norm, mode, phase, float(amplitude), hull_center, hull_angle, len_scale,
-                sharpness=float(sharpness), wavelength=wavelength,
+                sharpness=float(sharpness), wavelength=wavelength, geom=hull_geom,
             )
 
             for k in range(n_trails):
@@ -1900,6 +2479,7 @@ def generate_simulation_video(
     wind_speed: float,
     disable_pitch_rotation: bool,
     mode: str,
+    hull_shape: str,
     frequency: float,
     amplitude: float,
     wavelength: float,
@@ -1912,6 +2492,7 @@ def generate_simulation_video(
     scale_pairs_by_density: bool,
     damping_val: float,
     show_capsule: bool,
+    show_internal_cutaway: bool,
     show_microbio_particles: bool,
     show_stars: bool,
     cfd_vis_mode: str,
@@ -1922,11 +2503,14 @@ def generate_simulation_video(
     n_pairs: int,
 ):
     no_pitch = bool(disable_pitch_rotation)
-    show_cap = bool(show_capsule)
+    show_cutaway = bool(show_internal_cutaway)
+    show_cap = bool(show_capsule) and (not show_cutaway)
     show_microbio = bool(show_microbio_particles)
     show_stars_flag = bool(show_stars)
     show_dyn_field = bool(show_dynamic_field)
     show_med = bool(show_particles_and_trails)
+    hull_geom = get_hull_geom(show_cutaway, hull_shape=hull_shape)
+    ship_x_local = get_ship_x_local(hull_geom)
 
     trajectory = run_simulation(
         mode=mode,
@@ -1950,13 +2534,15 @@ def generate_simulation_video(
         disable_pitch_rotation=no_pitch,
         sharpness=float(sharpness),
         wavelength=float(wavelength),
+        show_internal_cutaway=show_cutaway,
+        hull_shape=hull_shape,
     )
     n_rendered = len(trajectory)
 
     cfd_enabled = cfd_vis_mode != "Off"
     is_wind = isinstance(env_mode, str) and ("wind" in env_mode.lower() or "продувк" in env_mode.lower())
     flow_vx = float(wind_speed) if is_wind else 0.0
-    any_hull_visible = show_cap or show_microbio
+    any_hull_visible = show_cap or show_cutaway or show_microbio
 
     plt.style.use("dark_background")
     fig, ax = plt.subplots(figsize=(16, 9), dpi=80)
@@ -2031,6 +2617,8 @@ def generate_simulation_video(
         )
         ax.add_patch(poly_layer)
         capsule_patches.append(poly_layer)
+
+    cutaway_artists = build_cutaway_ship_artists(ax, visible=show_cutaway)
 
     # Microbio physical particles assembly (body + internal neutral particles + surface dipole cores/electrons)
     microbio_hull_patch = Polygon(
@@ -2149,10 +2737,10 @@ def generate_simulation_video(
         # Metallic ship capsule
         if show_cap:
             y_center_l, upper_l, lower_l = evaluate_capsule_local_shell(
-                mode, phase_val, float(amplitude), sharpness=float(sharpness), wavelength=float(wavelength)
+                mode, phase_val, float(amplitude), sharpness=float(sharpness), wavelength=float(wavelength), geom=hull_geom
             )
             polys_w = build_metallic_capsule_layers_world(
-                SHIP_X_LOCAL,
+                ship_x_local,
                 y_center_l,
                 upper_l,
                 lower_l,
@@ -2160,6 +2748,7 @@ def generate_simulation_video(
                 angle,
                 n_layers=CAPSULE_LAYERS,
                 power_p=1.6,
+                geom=hull_geom,
             )
             for poly_patch, poly_pts in zip(capsule_patches, polys_w):
                 poly_patch.set_xy(poly_pts)
@@ -2167,6 +2756,18 @@ def generate_simulation_video(
         else:
             for poly_patch in capsule_patches:
                 poly_patch.set_visible(False)
+
+        cutaway_changed = update_cutaway_ship_artists(
+            cutaway_artists,
+            visible=show_cutaway,
+            mode=mode,
+            phase=phase_val,
+            amplitude=float(amplitude),
+            center=center,
+            angle=angle,
+            sharpness=float(sharpness),
+            wavelength=float(wavelength),
+        )
 
         # Microbio physical particles (hull contour + internal neutral particles + shell dipole particles)
         if show_microbio:
@@ -2263,6 +2864,7 @@ def generate_simulation_video(
             star_scatter,
             *dynamic_contour_artists,
             *capsule_patches,
+            *cutaway_changed,
             microbio_hull_patch,
             microbio_internal_scatter,
             microbio_hull_ions,
@@ -2361,7 +2963,7 @@ with gr.Blocks(title="Microbio 16:9") as demo:
         with gr.Row(elem_classes=["control-row"]):
             disable_pitch_chk = gr.Checkbox(
                 value=False,
-                label="Disable pitch rotation",
+                label="Disable pitch rotation & lateral drift",
             )
 
     with gr.Group(elem_classes=["control-block"]):
@@ -2376,6 +2978,11 @@ with gr.Blocks(title="Microbio 16:9") as demo:
                 ],
                 value="Fish — traveling wave",
                 label="Kinematics",
+            )
+            hull_shape_radio = gr.Radio(
+                choices=["Сигара", "Тик-так"],
+                value=DEFAULT_HULL_SHAPE,
+                label="Capsule shape",
             )
             frequency_slider = gr.Slider(0.01, 1.0, value=0.11, step=0.01, label="Frequency")
             amplitude_slider = gr.Slider(0.0, MAX_AMPLITUDE, value=0.25, step=0.02, label="Amplitude")
@@ -2404,6 +3011,7 @@ with gr.Blocks(title="Microbio 16:9") as demo:
         gr.Markdown("**Block 4 — Visualization & Fields**")
         with gr.Row(elem_classes=["control-row"]):
             show_capsule_chk = gr.Checkbox(value=True, label="Metallic ship capsule")
+            show_internal_cutaway_chk = gr.Checkbox(value=False, label="Internal ship structure (cutaway)")
             show_microbio_chk = gr.Checkbox(value=False, label="Microbio physical particles")
         with gr.Row(elem_classes=["control-row"]):
             show_dyn_field_chk = gr.Checkbox(value=True, label="Dynamic field")
@@ -2433,6 +3041,7 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             wind_speed_slider,
             disable_pitch_chk,
             mode_radio,
+            hull_shape_radio,
             frequency_slider,
             amplitude_slider,
             wavelength_slider,
@@ -2445,6 +3054,7 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             scale_pairs_by_density_chk,
             damping_slider,
             show_capsule_chk,
+            show_internal_cutaway_chk,
             show_microbio_chk,
             show_stars_chk,
             cfd_vis_radio,
