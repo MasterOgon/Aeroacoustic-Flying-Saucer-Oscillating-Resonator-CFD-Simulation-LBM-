@@ -85,11 +85,6 @@ DEFAULT_WAVELENGTH_HULL = 2.0 * np.pi / FISH_SPATIAL_K  # ~1.111 hull lengths
 MAX_AMPLITUDE = 0.25
 CURVATURE_GAIN = 24.0
 
-# PVDF-TrFE thin-film piezoelectric strain-rate & RC relaxation parameters
-PVDF_RC_TAU = 2.6          # Effective RC charge-leakage time constant (film + plasma/load)
-PVDF_VISCO_BETA = 0.18     # Viscoelastic strain-rate stiffening coefficient for PVDF-TrFE
-PVDF_RATE_REF = 0.50       # Reference curvature-charge rate |dq_eq/dt|
-
 # Enlarged cutaway ship geometry (centered in 6.0 x 3.375 domain with margins on left/right)
 CUTAWAY_HULL_LENGTH = 4.90
 CUTAWAY_HULL_HALF_LEN = 0.5 * CUTAWAY_HULL_LENGTH
@@ -372,25 +367,74 @@ def pairwise_medium_forces(pos: np.ndarray, charge: np.ndarray, species: np.ndar
     return np.sum(f_coul + f_qkin + f_fd, axis=1)
 
 
+def _compute_hull_wave_coords(
+    hull_pos: np.ndarray,
+    hull_center: np.ndarray,
+    hull_angle: float,
+    hull_length: float,
+    is_jellyfish: bool = False,
+) -> np.ndarray:
+    """
+    Normalized coordinate in [0, 1] along the propulsion axis:
+    - Longitudinal (nose=0 -> tail=1) for Fish, Stingray, and Peristaltic.
+    - Vertical (top=0 -> bottom=1) for Jellyfish.
+    """
+    if len(hull_pos) == 0:
+        return np.zeros(0, dtype=float)
+    rel = minimum_image(hull_pos - hull_center[None, :])
+    loc = rotate_2d(rel, -float(hull_angle))
+    if is_jellyfish:
+        y_span = max(float(np.max(np.abs(loc[:, 1]))), 1e-6)
+        return np.clip(0.5 * (1.0 - loc[:, 1] / y_span), 0.0, 1.0)
+    h_len = max(float(hull_length), 1e-6)
+    return np.clip((loc[:, 0] + 0.5 * h_len) / h_len, 0.0, 1.0)
+
+
 def _compute_hull_ion_charge_weights(
     n_nodes: int,
     surface_charge_weight: float,
-    running_charge_weights=None,
+    wave_coords=None,
+    wave_phase: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    mod_depth: float = 1.0,
+    pos_phase_shift: float = 0.40,
+    nose_pos_suppress: float = 0.75,
+    is_jellyfish: bool = False,
 ):
+    """Asymmetric traveling wave modulation for shell (+) and (-) charges."""
     if n_nodes <= 0:
         return np.zeros(0, dtype=float), np.zeros(0, dtype=float)
-    if running_charge_weights is not None:
-        redist = np.asarray(running_charge_weights, dtype=float)
-        redist = np.clip(redist - np.mean(redist), -1.0, 1.0)
-        ion_w = np.maximum(0.05, surface_charge_weight * (1.0 + 0.75 * redist))
-        elec_w = np.maximum(0.05, surface_charge_weight * (1.0 - 0.75 * redist))
-        ion_w = ion_w * (surface_charge_weight / max(float(np.mean(ion_w)), 1e-9))
-        elec_w = elec_w * (surface_charge_weight / max(float(np.mean(elec_w)), 1e-9))
-        return ion_w, elec_w
-    return (
-        np.full(n_nodes, surface_charge_weight, dtype=float),
-        np.full(n_nodes, surface_charge_weight, dtype=float),
-    )
+    if wave_coords is None or len(wave_coords) != n_nodes:
+        return (
+            np.full(n_nodes, surface_charge_weight, dtype=float),
+            np.full(n_nodes, surface_charge_weight, dtype=float),
+        )
+
+    coord = np.clip(np.asarray(wave_coords, dtype=float), 0.0, 1.0)
+    depth = float(np.clip(mod_depth, 0.0, 1.0))
+    shift = float(np.clip(pos_phase_shift, 0.0, 1.0)) * np.pi
+    suppress = float(np.clip(nose_pos_suppress, 0.0, 1.0))
+
+    if is_jellyfish:
+        # Vertical asymmetric wave synced to Jellyfish bell stroke (1.5*pi phase offset)
+        arg = float(wave_phase) + 1.5 * np.pi - 1.5 * np.pi * coord
+    else:
+        # Longitudinal nose->tail asymmetric wave for Fish, Stingray, Peristaltic
+        k = _wavelength_to_k(wavelength)
+        arg = float(wave_phase) - k * coord
+
+    # Broad negative trough collects heavy (+) ions; narrow delayed positive peak kicks them off
+    w_neg = np.clip(0.5 - 0.5 * np.sin(arg), 0.0, 1.0)
+    w_pos = np.clip(0.5 + 0.5 * np.sin(arg - shift), 0.0, 1.0) ** 2.5
+    tail_bias = (1.0 - suppress) + suppress * (coord ** 1.2)
+    w_pos_raw = w_pos * tail_bias
+
+    w_pos_norm = w_pos_raw * (surface_charge_weight / max(float(np.mean(w_pos_raw)), 1e-9))
+    w_neg_norm = w_neg * (surface_charge_weight / max(float(np.mean(w_neg)), 1e-9))
+
+    ion_w = (1.0 - depth) * surface_charge_weight + depth * w_pos_norm
+    elec_w = (1.0 - depth) * surface_charge_weight + depth * w_neg_norm
+    return ion_w, elec_w
 
 
 def hull_surface_forces(
@@ -401,7 +445,13 @@ def hull_surface_forces(
     hull_elecs: np.ndarray,
     hull_center: np.ndarray,
     surface_charge_weight: float,
-    running_charge_weights=None,
+    wave_coords=None,
+    wave_phase: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    mod_depth: float = 1.0,
+    pos_phase_shift: float = 0.40,
+    nose_pos_suppress: float = 0.75,
+    is_jellyfish: bool = False,
 ):
     """Conservative interaction between medium charges and hull surface dipoles."""
     n_nodes = len(hull_ions)
@@ -410,7 +460,15 @@ def hull_surface_forces(
 
     hull_pos_charges = np.vstack([hull_ions, hull_elecs])
     ion_w, elec_w = _compute_hull_ion_charge_weights(
-        n_nodes, surface_charge_weight, running_charge_weights
+        n_nodes,
+        surface_charge_weight,
+        wave_coords=wave_coords,
+        wave_phase=wave_phase,
+        wavelength=wavelength,
+        mod_depth=mod_depth,
+        pos_phase_shift=pos_phase_shift,
+        nose_pos_suppress=nose_pos_suppress,
+        is_jellyfish=is_jellyfish,
     )
     hull_q = np.concatenate([ion_w, -elec_w])
 
@@ -884,25 +942,7 @@ def make_hull_nodes(
         wavelength=wavelength, stingray_mode=stingray_mode,
         peristaltic_mode=peristaltic_mode, geom=g,
     )
-    if running_charges and pvdf_state is not None:
-        if "q_eq_prev" not in pvdf_state or len(pvdf_state["q_eq_prev"]) != len(q_f_eq):
-            pvdf_state["q_eq_prev"] = q_f_eq.copy()
-            pvdf_state["q_dyn"] = np.zeros_like(q_f_eq)
-        else:
-            dt_eff = max(float(dt_step), 1e-12)
-            dq_eq = q_f_eq - pvdf_state["q_eq_prev"]
-            rate = np.abs(dq_eq) / dt_eff
-            k_visco = 1.0 + PVDF_VISCO_BETA * np.log1p(rate / PVDF_RATE_REF)
-            alpha_rc = dt_eff / max(PVDF_RC_TAU, 1e-12)
-            decay = np.exp(-alpha_rc)
-            gen_factor = (1.0 - decay) / max(alpha_rc, 1e-12)
-            q_dyn = pvdf_state["q_dyn"] * decay + k_visco * dq_eq * gen_factor
-            q_dyn = np.clip(q_dyn, -1.0, 1.0)
-            pvdf_state["q_eq_prev"] = q_f_eq.copy()
-            pvdf_state["q_dyn"] = q_dyn
-        q_f = pvdf_state["q_dyn"]
-    else:
-        q_f = q_f_eq
+    q_f = q_f_eq
 
     seg_dx = np.roll(x_f, -1) - x_f
     seg_dy = np.roll(y_f, -1) - y_f
@@ -944,7 +984,7 @@ def make_hull_nodes(
     hull_ions = hull_pos - normals * (SURFACE_DIPOLE_OFFSET * 0.5)
     hull_elecs = hull_pos + normals * (SURFACE_DIPOLE_OFFSET * 0.5)
 
-    running_weights = q_nodes if running_charges else None
+    running_weights = None
     return hull_pos, hull_ions, hull_elecs, normals, running_weights, length_scale
 
 
@@ -2023,7 +2063,6 @@ def run_simulation(
     frames: int,
     n_pairs: int,
     seed: int,
-    running_charges: bool,
     env_mode: str,
     wind_speed: float,
     cfd_vis_mode: str,
@@ -2034,6 +2073,9 @@ def run_simulation(
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
     show_internal_cutaway: bool = False,
     hull_shape: str = DEFAULT_HULL_SHAPE,
+    charge_mod_depth: float = 1.0,
+    pos_phase_shift: float = 0.40,
+    nose_pos_suppress: float = 0.75,
 ):
     """Integrates the coupled 'medium + ship/bacterium' trajectory."""
     hull_geom = get_hull_geom(bool(show_internal_cutaway), hull_shape=hull_shape)
@@ -2046,7 +2088,7 @@ def run_simulation(
     damping_coeff = float(np.clip(damping_val, 0.0, 1.0))
     medium_temp_val = float(np.clip(medium_temp, 0.0, MEDIUM_TEMP_MAX))
     glow_gain_val = max(0.001, float(cfd_glow_gain))
-    use_running = bool(running_charges)
+    is_jellyfish = (_mode_blend(mode) < 0.5)
     n_frames = max(10, int(frames))
 
     is_wind_tunnel = isinstance(env_mode, str) and ("wind" in env_mode.lower() or "продувк" in env_mode.lower())
@@ -2095,11 +2137,11 @@ def run_simulation(
     phase = 0.0
     surf_weight = 1.0 if n_hull_nodes > 0 else 0.0
 
-    pvdf_state = {} if use_running else None
+    pvdf_state = None
     collision_nodes = max(n_hull_nodes, 140)
     hull_pos0, hull_ions0, _, _, _, _ = make_hull_nodes(
         mode, phase, float(amplitude), collision_nodes,
-        running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
+        running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
         sharpness=float(sharpness),
         wavelength=wavelength,
         geom=hull_geom,
@@ -2135,7 +2177,7 @@ def run_simulation(
             if prev_hull_ions_frame is None:
                 _, prev_hull_ions_frame, _, _, _, _ = make_hull_nodes(
                     mode, phase, float(amplitude), n_hull_nodes,
-                    running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
+                    running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
                     sharpness=float(sharpness),
                     wavelength=wavelength,
                     geom=hull_geom,
@@ -2146,7 +2188,7 @@ def run_simulation(
         # 1. Один расчёт геометрии на весь подшаг + сохранение локальных координат для быстрого поворота
         hull_pos, hull_ions, hull_elecs, _, run_w, len_scale = make_hull_nodes(
             mode, phase, float(amplitude), n_hull_nodes,
-            running_charges=use_running, center_xy=hull_center, hull_angle=hull_angle,
+            running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
             sharpness=float(sharpness),
             wavelength=wavelength,
             geom=hull_geom,
@@ -2188,9 +2230,23 @@ def run_simulation(
         force = pairwise_medium_forces(pos, charge, species)
         hull_force = np.zeros(2, dtype=float)
         hull_torque = 0.0
+        wave_coords_nodes = (
+            _compute_hull_wave_coords(
+                hull_pos, hull_center, hull_angle, hull_geom["length"], is_jellyfish=is_jellyfish
+            )
+            if n_hull_nodes > 0
+            else None
+        )
         if n_hull_nodes > 0 and surf_weight > 0.0:
             f_surf, f_react, t_react = hull_surface_forces(
-                pos, species, charge, hull_ions, hull_elecs, hull_center, surf_weight, run_w
+                pos, species, charge, hull_ions, hull_elecs, hull_center, surf_weight,
+                wave_coords=wave_coords_nodes,
+                wave_phase=phase,
+                wavelength=wavelength,
+                mod_depth=charge_mod_depth,
+                pos_phase_shift=pos_phase_shift,
+                nose_pos_suppress=nose_pos_suppress,
+                is_jellyfish=is_jellyfish,
             )
             force += f_surf
             hull_force = f_react
@@ -2305,7 +2361,14 @@ def run_simulation(
         hull_torque2 = 0.0
         if n_hull_nodes > 0 and surf_weight > 0.0:
             f_surf2, f_react2, t_react2 = hull_surface_forces(
-                pos, species, charge, hull_ions, hull_elecs, hull_center, surf_weight, run_w
+                pos, species, charge, hull_ions, hull_elecs, hull_center, surf_weight,
+                wave_coords=wave_coords_nodes,
+                wave_phase=phase,
+                wavelength=wavelength,
+                mod_depth=charge_mod_depth,
+                pos_phase_shift=pos_phase_shift,
+                nose_pos_suppress=nose_pos_suppress,
+                is_jellyfish=is_jellyfish,
             )
             force2 += f_surf2
             hull_force2 = f_react2
@@ -2386,7 +2449,17 @@ def run_simulation(
                 if len(trails_buf[k]) > TRAIL_LEN:
                     trails_buf[k].pop(0)
 
-            hull_ion_q, hull_elec_q = _compute_hull_ion_charge_weights(n_hull_nodes, surf_weight, run_w)
+            hull_ion_q, hull_elec_q = _compute_hull_ion_charge_weights(
+                n_hull_nodes,
+                surf_weight,
+                wave_coords=wave_coords_nodes,
+                wave_phase=phase,
+                wavelength=wavelength,
+                mod_depth=charge_mod_depth,
+                pos_phase_shift=pos_phase_shift,
+                nose_pos_suppress=nose_pos_suppress,
+                is_jellyfish=is_jellyfish,
+            )
 
             phi_frame = None
             if show_dynamic_field:
@@ -2442,7 +2515,8 @@ def run_simulation(
                 "hull_pos": (geom_hull_pos % np.array([BOX_X, BOX_Y])).copy(),
                 "hull_ions": (hull_ions % np.array([BOX_X, BOX_Y])).copy(),
                 "hull_elecs": (hull_elecs % np.array([BOX_X, BOX_Y])).copy(),
-                "running_q": None if run_w is None else run_w.copy(),
+                "ion_q": hull_ion_q.copy(),
+                "elec_q": hull_elec_q.copy(),
                 "internal": (internal_world % np.array([BOX_X, BOX_Y])).copy(),
                 "pos": pos.copy(),
                 "trails": [np.array(tr) for tr in trails_buf],
@@ -2484,7 +2558,6 @@ def generate_simulation_video(
     amplitude: float,
     wavelength: float,
     sharpness: float,
-    running_charges: bool,
     surface_density: float,
     body_mass_scale: float,
     medium_temp: float,
@@ -2501,6 +2574,9 @@ def generate_simulation_video(
     show_particles_and_trails: bool,
     frames: int,
     n_pairs: int,
+    charge_mod_depth: float = 1.0,
+    pos_phase_shift: float = 0.40,
+    nose_pos_suppress: float = 0.75,
 ):
     no_pitch = bool(disable_pitch_rotation)
     show_cutaway = bool(show_internal_cutaway)
@@ -2525,7 +2601,6 @@ def generate_simulation_video(
         frames=frames,
         n_pairs=n_pairs,
         seed=SEED,
-        running_charges=running_charges,
         env_mode=env_mode,
         wind_speed=wind_speed,
         cfd_vis_mode=cfd_vis_mode,
@@ -2536,6 +2611,9 @@ def generate_simulation_video(
         wavelength=float(wavelength),
         show_internal_cutaway=show_cutaway,
         hull_shape=hull_shape,
+        charge_mod_depth=float(charge_mod_depth),
+        pos_phase_shift=float(pos_phase_shift),
+        nose_pos_suppress=float(nose_pos_suppress),
     )
     n_rendered = len(trajectory)
 
@@ -2769,7 +2847,7 @@ def generate_simulation_video(
             wavelength=float(wavelength),
         )
 
-        # Microbio physical particles (hull contour + internal neutral particles + shell dipole particles)
+        # Microbio physical particles (hull contour + internal neutral particles + asymmetric dipole wave)
         if show_microbio:
             microbio_hull_patch.set_visible(True)
             microbio_internal_scatter.set_visible(True)
@@ -2790,25 +2868,23 @@ def generate_simulation_video(
                 elecs_uw = center[None, :] + minimum_image(st["hull_elecs"] - center[None, :])
                 microbio_hull_ions.set_offsets(ions_uw)
                 microbio_hull_elecs.set_offsets(elecs_uw)
-                if st["running_q"] is not None:
-                    rq = st["running_q"]
-                    pos_t = np.clip(rq, 0.0, 1.0)
-                    neg_t = np.clip(-rq, 0.0, 1.0)
-                    ion_cols = np.column_stack([
-                        (215 + 40 * pos_t) / 255.0,
-                        (165 - 114 * pos_t) / 255.0,
-                        (158 - 107 * pos_t) / 255.0,
-                    ])
-                    elec_cols = np.column_stack([
-                        (153 - 118 * neg_t) / 255.0,
-                        (211 - 71 * neg_t) / 255.0,
-                        np.ones_like(neg_t),
-                    ])
-                    microbio_hull_ions.set_color(ion_cols)
-                    microbio_hull_elecs.set_color(elec_cols)
-                else:
-                    microbio_hull_ions.set_color("#ff9e8f")
-                    microbio_hull_elecs.set_color("#99d3ff")
+
+                ion_q = st["ion_q"]
+                elec_q = st["elec_q"]
+                pos_t = np.clip(ion_q / max(float(np.max(ion_q)), 1e-9), 0.0, 1.0)
+                neg_t = np.clip(elec_q / max(float(np.max(elec_q)), 1e-9), 0.0, 1.0)
+                ion_cols = np.column_stack([
+                    (215 + 40 * pos_t) / 255.0,
+                    (165 - 114 * pos_t) / 255.0,
+                    (158 - 107 * pos_t) / 255.0,
+                ])
+                elec_cols = np.column_stack([
+                    (153 - 118 * neg_t) / 255.0,
+                    (211 - 71 * neg_t) / 255.0,
+                    np.ones_like(neg_t),
+                ])
+                microbio_hull_ions.set_color(ion_cols)
+                microbio_hull_elecs.set_color(elec_cols)
             else:
                 microbio_hull_ions.set_offsets(np.empty((0, 2)))
                 microbio_hull_elecs.set_offsets(np.empty((0, 2)))
@@ -2991,7 +3067,19 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             )
             sharpness_slider = gr.Slider(0.0, 1.0, value=0.0, step=0.05, label="Sharpness (shock pulse)")
         with gr.Row(elem_classes=["control-row"]):
-            running_charges_chk = gr.Checkbox(value=True, label="Running shell charges")
+            charge_mod_depth_slider = gr.Slider(
+                0.0, 1.0, value=1.0, step=0.05,
+                label="Charge modulation depth",
+            )
+            pos_phase_shift_slider = gr.Slider(
+                0.0, 1.0, value=0.40, step=0.05,
+                label="Positive peak phase lag (π rad)",
+            )
+            nose_pos_suppress_slider = gr.Slider(
+                0.0, 1.0, value=0.75, step=0.05,
+                label="Nose / top (+) suppression",
+            )
+        with gr.Row(elem_classes=["control-row"]):
             surface_density_slider = gr.Slider(0.0, 10.0, value=0.5, step=0.1, label="Shell node density")
             body_mass_slider = gr.Slider(0.0, 10.0, value=0.0, step=0.1, label="Ship internal mass")
 
@@ -3046,7 +3134,6 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             amplitude_slider,
             wavelength_slider,
             sharpness_slider,
-            running_charges_chk,
             surface_density_slider,
             body_mass_slider,
             medium_temp_slider,
@@ -3063,6 +3150,9 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             show_particles_trails_chk,
             frames_slider,
             n_pairs_slider,
+            charge_mod_depth_slider,
+            pos_phase_shift_slider,
+            nose_pos_suppress_slider,
         ],
         outputs=[video_out],
     )
