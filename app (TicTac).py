@@ -525,6 +525,196 @@ def hull_surface_forces(
     return total_force_on_medium, reaction_on_hull, torque_on_hull
 
 
+# ----------------------------- Passive 2-Mode Elastic Resonator -----------------------------
+
+def _evaluate_modal_hull_deformation(
+    x_norm: np.ndarray,
+    q1: float,
+    q2: float,
+    mode_fish: float,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    stingray_mode: bool = False,
+    peristaltic_mode: bool = False,
+):
+    """Evaluates local hull bending/breathing from 2 passive modal coordinates (q1, q2)."""
+    s = 0.5 * (x_norm + 1.0)
+    spatial_k = _wavelength_to_k(wavelength)
+    c_ks = np.cos(spatial_k * s)
+    s_ks = np.sin(spatial_k * s)
+    q_comb = q1 * c_ks + q2 * s_ks
+    zeros = np.zeros_like(s)
+
+    if peristaltic_mode:
+        env = np.maximum(0.0, 1.0 - x_norm ** 2)
+        dr = env * q_comb
+        return zeros, dr
+    if mode_fish < 0.5:
+        # Jellyfish symmetric bell oscillation driven by passive mode q1/q2
+        env = np.maximum(0.0, 1.0 - x_norm ** 2)
+        yc = env * q_comb
+        return yc, zeros
+    if stingray_mode:
+        n_waves = max(spatial_k / (2.0 * np.pi), 1.0)
+        env = np.ones_like(s) / np.sqrt(n_waves)
+        yc = env * q_comb
+        return yc, zeros
+    # Fish: nose-to-tail bending envelope
+    env = np.maximum(0.0, s) ** 1.35
+    yc = env * q_comb
+    return yc, zeros
+
+
+def make_hull_nodes_modal(
+    mode,
+    q1: float,
+    q2: float,
+    n_nodes: int,
+    center_xy=None,
+    hull_angle: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    geom: dict = None,
+):
+    """Builds hull contour, dipole charges, and modal basis metadata from passive (q1, q2)."""
+    g = geom if geom is not None else get_hull_geom(False)
+    if center_xy is None:
+        center_xy = np.array([HULL_INIT_X, HULL_INIT_Y], dtype=float)
+    else:
+        center_xy = np.asarray(center_xy, dtype=float)
+
+    n_nodes = max(0, int(n_nodes))
+    if n_nodes == 0:
+        empty = np.zeros((0, 2))
+        return empty, empty, empty, empty, None, 1.0
+
+    mode_fish = _mode_blend(mode)
+    stingray_mode = _is_stingray_mode(mode)
+    peristaltic_mode = _is_peristaltic_mode(mode)
+
+    u_fine = np.linspace(0.0, 1.0, 320, endpoint=False)
+    theta = 2.0 * np.pi * u_fine
+    s = 0.5 - 0.5 * np.cos(theta)
+    x_norm = 2.0 * s - 1.0
+    r_prof = _bacterium_radius_profile(x_norm, r_max=g["r_max"], cap_start=g["cap_start"])
+    side_sign = np.where(np.sin(theta) >= 0.0, 1.0, -1.0)
+    yc, dr = _evaluate_modal_hull_deformation(
+        x_norm, q1, q2, mode_fish, wavelength=wavelength,
+        stingray_mode=stingray_mode, peristaltic_mode=peristaltic_mode,
+    )
+    x_f = x_norm * g["half_len"]
+    y_f = yc + side_sign * np.maximum(0.02, r_prof + dr)
+
+    seg_dx = np.roll(x_f, -1) - x_f
+    seg_dy = np.roll(y_f, -1) - y_f
+    curr_len = float(np.sum(np.hypot(seg_dx, seg_dy)))
+    length_scale = g["ref_perimeter"] / max(curr_len, 1e-9)
+
+    cx_f = float(np.mean(x_f))
+    cy_f = float(np.mean(y_f))
+    x_s = (x_f - cx_f) * length_scale
+    y_s = (y_f - cy_f) * length_scale
+
+    d_s = np.hypot(np.roll(x_s, -1) - x_s, np.roll(y_s, -1) - y_s)
+    cum_s = np.concatenate([[0.0], np.cumsum(d_s)])
+    total_s = cum_s[-1]
+    target_s = np.linspace(0.0, total_s, n_nodes, endpoint=False)
+
+    x = np.interp(target_s, cum_s, np.append(x_s, x_s[0]))
+    y = np.interp(target_s, cum_s, np.append(y_s, y_s[0]))
+
+    tx = np.roll(x, -1) - np.roll(x, 1)
+    ty = np.roll(y, -1) - np.roll(y, 1)
+    t_norm = np.hypot(tx, ty) + 1e-12
+    tx /= t_norm
+    ty /= t_norm
+
+    n1_x, n1_y = ty, -tx
+    n2_x, n2_y = -ty, tx
+    dot1 = float(np.sum((x - np.mean(x)) * n1_x + (y - np.mean(y)) * n1_y))
+    normals_local = np.column_stack((n1_x, n1_y)) if dot1 >= 0.0 else np.column_stack((n2_x, n2_y))
+
+    local_hull = np.column_stack((x, y))
+    rot_hull = rotate_2d(local_hull, hull_angle)
+    normals = rotate_2d(normals_local, hull_angle)
+
+    hull_pos = center_xy[None, :] + rot_hull
+    hull_ions = hull_pos - normals * (SURFACE_DIPOLE_OFFSET * 0.5)
+    hull_elecs = hull_pos + normals * (SURFACE_DIPOLE_OFFSET * 0.5)
+    return hull_pos, hull_ions, hull_elecs, normals, None, length_scale
+
+
+def compute_hull_node_forces(
+    pos: np.ndarray,
+    species: np.ndarray,
+    charge: np.ndarray,
+    hull_ions: np.ndarray,
+    hull_elecs: np.ndarray,
+    surface_charge_weight: float,
+    wave_coords=None,
+    wave_phase: float = 0.0,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    mod_depth: float = 1.0,
+    pos_phase_shift: float = 0.40,
+    nose_pos_suppress: float = 0.75,
+    is_jellyfish: bool = False,
+):
+    """Returns (force_on_each_hull_node (n_nodes, 2), total_reaction_on_hull (2,))."""
+    n_nodes = len(hull_ions)
+    if n_nodes == 0 or len(pos) == 0:
+        return np.zeros((n_nodes, 2), dtype=float), np.zeros(2, dtype=float)
+
+    hull_pos_charges = np.vstack([hull_ions, hull_elecs])
+    ion_w, elec_w = _compute_hull_ion_charge_weights(
+        n_nodes, surface_charge_weight, wave_coords=wave_coords, wave_phase=wave_phase,
+        wavelength=wavelength, mod_depth=mod_depth,
+        pos_phase_shift=pos_phase_shift, nose_pos_suppress=nose_pos_suppress,
+        is_jellyfish=is_jellyfish,
+    )
+    hull_q = np.concatenate([ion_w, -elec_w])
+
+    dr = minimum_image(pos[:, None, :] - hull_pos_charges[None, :, :])
+    r2_raw = np.sum(dr * dr, axis=2)
+    r2_soft = r2_raw + COULOMB_SOFTENING ** 2
+    qq = charge[:, None] * hull_q[None, :]
+    pair_f_coul = COULOMB_K * ((qq * (r2_soft ** (-1.5)))[:, :, None] * dr)
+
+    pair_f_qkin = np.zeros_like(dr)
+    pair_f_fd = np.zeros_like(dr)
+    core_mask = species == 0
+    elec_mask = species == 1
+
+    if np.any(core_mask):
+        p_core = pos[core_mask]
+        dr_cc = minimum_image(p_core[:, None, :] - hull_ions[None, :, :])
+        r_cc = np.linalg.norm(dr_cc, axis=2) + 1e-12
+        arg_cc = np.clip((r_cc - FD_RF_CORE) / FD_LAMBDA_CORE, -40.0, 40.0)
+        mag_cc = (FD_KT_CORE / FD_LAMBDA_CORE) * ion_w[None, :] / (1.0 + np.exp(arg_cc))
+        mag_cc[r_cc > (FD_RF_CORE + FD_CUTOFF_MULT * FD_LAMBDA_CORE)] = 0.0
+        pair_f_fd[core_mask, :n_nodes, :] += (mag_cc / r_cc)[:, :, None] * dr_cc
+
+        dr_ce = minimum_image(p_core[:, None, :] - hull_elecs[None, :, :])
+        r2_ce = np.sum(dr_ce * dr_ce, axis=2)
+        coeff_ce = (2.0 * Q_KIN_SCALE * elec_w[None, :]) / ((r2_ce + Q_KIN_EPS ** 2) ** 2)
+        pair_f_qkin[core_mask, n_nodes:, :] += coeff_ce[:, :, None] * dr_ce
+
+    if np.any(elec_mask):
+        p_elec = pos[elec_mask]
+        dr_ee = minimum_image(p_elec[:, None, :] - hull_elecs[None, :, :])
+        r_ee = np.linalg.norm(dr_ee, axis=2) + 1e-12
+        arg_ee = np.clip((r_ee - FD_RF_ELEC) / FD_LAMBDA_ELEC, -40.0, 40.0)
+        mag_ee = (FD_KT_ELEC / FD_LAMBDA_ELEC) * elec_w[None, :] / (1.0 + np.exp(arg_ee))
+        mag_ee[r_ee > (FD_RF_ELEC + FD_CUTOFF_MULT * FD_LAMBDA_ELEC)] = 0.0
+        pair_f_fd[elec_mask, n_nodes:, :] += (mag_ee / r_ee)[:, :, None] * dr_ee
+
+        dr_ec = minimum_image(p_elec[:, None, :] - hull_ions[None, :, :])
+        r2_ec = np.sum(dr_ec * dr_ec, axis=2)
+        coeff_ec = (2.0 * Q_KIN_SCALE * ion_w[None, :]) / ((r2_ec + Q_KIN_EPS ** 2) ** 2)
+        pair_f_qkin[elec_mask, :n_nodes, :] += coeff_ec[:, :, None] * dr_ec
+
+    f_on_charges = -np.sum(pair_f_coul + pair_f_qkin + pair_f_fd, axis=0)
+    f_on_nodes = f_on_charges[:n_nodes] + f_on_charges[n_nodes:]
+    return f_on_nodes, np.sum(f_on_nodes, axis=0)
+
+
 # ----------------------------- Hull Geometry & Kinematics -----------------------------
 
 def _bacterium_radius_profile(
@@ -1006,6 +1196,298 @@ def _compute_hull_moment_of_inertia(
         i_int = (internal_mass / len(internal_world)) * float(np.sum(np.sum(r_i * r_i, axis=1)))
 
     return max(i_shell + i_int, 1e-4)
+
+
+
+# ----------------------------- Magnetic Field & Boris Pusher (MHD) -----------------------------
+
+def _parse_mag_mode(mag_mode) -> str:
+    """Normalizes Gradio/API magnetic pumping mode label to 'off', 'magnetosonic', or 'alfvenic'."""
+    if not isinstance(mag_mode, str):
+        return "off"
+    low = mag_mode.strip().lower()
+    if "magnetosonic" in low or "магнитозвук" in low:
+        return "magnetosonic"
+    if "alfv" in low or "альфвен" in low:
+        return "alfvenic"
+    return "off"
+
+
+def evaluate_magnetic_field(
+    pts_world: np.ndarray,
+    hull_center: np.ndarray,
+    hull_angle: float,
+    phase: float,
+    wavelength: float,
+    hull_geom: dict,
+    mag_mode: str = "Off",
+    b_strength: float = 0.0,
+    b_mod_depth: float = 0.8,
+    is_jellyfish: bool = False,
+    mode: str = "Peristaltic — worm wave",
+    amplitude: float = 0.0,
+    sharpness: float = 0.0,
+) -> np.ndarray:
+    """
+    Evaluates the 3D magnetic field B(x, y, t) = (Bx, By, Bz) in world coordinates
+    at arbitrary 2D points `pts_world` (shape (N, 2)), respecting MIC periodic
+    boundaries and smoothly decaying to zero for r >= 1.5 * L to avoid wrap-around
+    self-interaction.
+    """
+    pts = np.asarray(pts_world, dtype=float)
+    n_pts = len(pts)
+    mode_key = _parse_mag_mode(mag_mode)
+    b0 = float(b_strength)
+    if n_pts == 0 or mode_key == "off" or abs(b0) <= 1e-12:
+        return np.zeros((n_pts, 3), dtype=float)
+
+    hull_c = np.asarray(hull_center, dtype=float)
+    rel = minimum_image(pts - hull_c[None, :])
+    loc = rotate_2d(rel, -float(hull_angle))
+    x_loc = loc[:, 0]
+    y_loc = loc[:, 1]
+
+    L = max(float(hull_geom.get("length", HULL_LENGTH)), 1e-6)
+    half_L = 0.5 * L
+    r_max = max(float(hull_geom.get("r_max", HULL_R_MAX)), 1e-6)
+    m_b = float(np.clip(b_mod_depth, 0.0, 1.0))
+
+    # Smooth C1 cutoff to zero at r >= 1.5 * L (eliminates periodic wrap-around self-interaction)
+    dist = np.hypot(x_loc, y_loc)
+    r_start = 1.15 * L
+    r_end = 1.50 * L
+    t_cut = np.clip((dist - r_start) / max(r_end - r_start, 1e-6), 0.0, 1.0)
+    taper = 0.5 * (1.0 + np.cos(np.pi * t_cut))
+
+    # Follow instantaneous flexing/flapping hull deformation as if coils are mounted on the moving body
+    amp_val = float(np.clip(amplitude, 0.0, MAX_AMPLITUDE))
+    mode_fish = _mode_blend(mode)
+    stingray_flag = _is_stingray_mode(mode)
+    peristaltic_flag = _is_peristaltic_mode(mode)
+    theta_coil = None
+
+    if is_jellyfish:
+        y_bell = np.zeros_like(x_loc)
+        if amp_val > 1e-6:
+            x_n = np.clip(x_loc / half_L, -1.0, 1.0)
+            y_bell, _, _, _, _, _ = _evaluate_bacterium_deformation(
+                x_n, phase, amp_val, 0.0, sharpness=sharpness,
+                wavelength=wavelength, stingray_mode=False,
+                peristaltic_mode=False, hull_length=L,
+            )
+            eps_n = 1e-2
+            yb_p, _, _, _, _, _ = _evaluate_bacterium_deformation(
+                np.clip(x_n + eps_n, -1.0, 1.0), phase, amp_val, 0.0,
+                sharpness=sharpness, wavelength=wavelength,
+                stingray_mode=False, peristaltic_mode=False, hull_length=L,
+            )
+            yb_m, _, _, _, _, _ = _evaluate_bacterium_deformation(
+                np.clip(x_n - eps_n, -1.0, 1.0), phase, amp_val, 0.0,
+                sharpness=sharpness, wavelength=wavelength,
+                stingray_mode=False, peristaltic_mode=False, hull_length=L,
+            )
+            slope_bell = (yb_p - yb_m) / (2.0 * eps_n * half_L)
+            theta_coil = np.arctan(slope_bell)
+        u_ax = -(y_loc - y_bell)
+        u_perp = x_loc
+        ax_len = max(2.0 * r_max, 0.28)
+        half_ax = 0.5 * ax_len
+        r_ref = max(half_L, 0.45)
+        s_coord = np.clip((u_ax + half_ax) / ax_len, 0.0, 1.5)
+        wave_arg = float(phase) + 1.5 * np.pi - 1.5 * np.pi * s_coord
+    else:
+        u_ax = x_loc
+        ax_len = L
+        half_ax = half_L
+        r_ref = r_max
+        if amp_val > 1e-6:
+            x_n = np.clip(x_loc / half_L, -1.0, 1.0)
+            y_c, _, dr_c, _, _, _ = _evaluate_bacterium_deformation(
+                x_n, phase, amp_val, mode_fish, sharpness=sharpness,
+                wavelength=wavelength, stingray_mode=stingray_flag,
+                peristaltic_mode=peristaltic_flag, hull_length=L,
+            )
+            if peristaltic_flag:
+                u_perp = y_loc
+                r_ref = np.maximum(0.05, r_max + dr_c)
+            else:
+                eps_n = 1e-2
+                yc_p, _, _, _, _, _ = _evaluate_bacterium_deformation(
+                    np.clip(x_n + eps_n, -1.0, 1.0), phase, amp_val, mode_fish,
+                    sharpness=sharpness, wavelength=wavelength,
+                    stingray_mode=stingray_flag, peristaltic_mode=False, hull_length=L,
+                )
+                yc_m, _, _, _, _, _ = _evaluate_bacterium_deformation(
+                    np.clip(x_n - eps_n, -1.0, 1.0), phase, amp_val, mode_fish,
+                    sharpness=sharpness, wavelength=wavelength,
+                    stingray_mode=stingray_flag, peristaltic_mode=False, hull_length=L,
+                )
+                slope_c = (yc_p - yc_m) / (2.0 * eps_n * half_L)
+                dx_aft = np.maximum(0.0, x_loc - half_L)
+                aft_fade = np.exp(-dx_aft / (0.85 * L))
+                y_axis = y_c + slope_c * dx_aft * aft_fade
+                slope_axis = slope_c * aft_fade
+                u_perp = y_loc - y_axis
+                theta_coil = np.arctan(slope_axis)
+        else:
+            u_perp = y_loc
+        s_coord = (u_ax + half_ax) / ax_len
+        k_spatial = _wavelength_to_k(wavelength)
+        wave_arg = float(phase) - k_spatial * s_coord
+
+    plug_wave = np.clip(np.sin(wave_arg), 0.0, 1.0) ** 2
+
+    if mode_key == "magnetosonic":
+        # Pure rectified AC traveling magnetic plug (zero DC bias eliminates stationary bow bumper)
+        r_eff = np.maximum(1.3 * r_ref, 0.45) if is_jellyfish else np.maximum(2.6 * r_ref, 0.28)
+        aft_du = np.maximum(0.0, u_ax - half_ax)
+        r_eff_aft = r_eff * (1.0 + 1.4 * (aft_du / ax_len))
+        rise_shift = 0.10 * ax_len if is_jellyfish else 0.20 * ax_len
+        rise_width = 0.20 * ax_len if is_jellyfish else 0.14 * ax_len
+        rise_nose = 0.5 * (1.0 + np.tanh((u_ax - rise_shift) / rise_width))
+        decay_aft = np.exp(-((aft_du / (0.65 * ax_len if is_jellyfish else 0.40 * ax_len)) ** 1.6))
+        env_nozzle = rise_nose * decay_aft * np.exp(-((u_perp / r_eff_aft) ** 2)) * taper
+
+        b_z = b0 * env_nozzle * (m_b * plug_wave)
+        b_out = np.zeros((n_pts, 3), dtype=float)
+        b_out[:, 2] = b_z
+        return b_out
+
+    # mode_key == "alfvenic": pure rectified AC traveling plug + diverging aft nozzle
+    u_noz = 0.25 * ax_len if is_jellyfish else 0.35 * ax_len
+    r_sol = np.maximum(1.2 * r_ref, 0.40) if is_jellyfish else np.maximum(2.2 * r_ref, 0.26)
+    noz_span = 0.65 * ax_len
+    xi = np.maximum(0.0, (u_ax - u_noz) / noz_span)
+    flare = 1.0 + 2.2 * (xi ** 1.35)
+    r_noz = r_sol * flare
+
+    rise_nose = 0.5 * (1.0 + np.tanh((u_ax - 0.00 * ax_len) / (0.14 * ax_len)))
+    gauss_r = np.exp(-((u_perp / r_noz) ** 2))
+    env_long = rise_nose * gauss_r * taper * (m_b * plug_wave)
+
+    b_ax_loc = b0 * (r_sol / r_noz) * env_long
+    dflare_du = np.where(
+        u_ax > u_noz,
+        2.2 * 1.35 * (np.maximum(xi, 1e-6) ** 0.35) / noz_span,
+        0.0,
+    )
+    b_perp_loc = b_ax_loc * (u_perp / np.maximum(r_noz, 1e-6)) * (r_sol * dflare_du)
+
+    wave_mod = np.sin(wave_arg)
+    b_z_tilde = b0 * 0.55 * env_long * wave_mod
+    b_perp_loc = b_perp_loc + b0 * 0.18 * env_long * wave_mod
+
+    if is_jellyfish:
+        # Map (u_ax=-y_loc, u_perp=x_loc) back to (B_x_loc, B_y_loc)
+        b_x_loc = b_perp_loc
+        b_y_loc = -b_ax_loc
+    else:
+        b_x_loc = b_ax_loc
+        b_y_loc = b_perp_loc
+
+    if theta_coil is not None:
+        ct = np.cos(theta_coil)
+        st = np.sin(theta_coil)
+        bx_r = b_x_loc * ct - b_y_loc * st
+        by_r = b_x_loc * st + b_y_loc * ct
+        b_x_loc, b_y_loc = bx_r, by_r
+
+    b_xy_world = rotate_2d(np.column_stack((b_x_loc, b_y_loc)), float(hull_angle))
+    return np.column_stack((b_xy_world[:, 0], b_xy_world[:, 1], b_z_tilde))
+
+
+def boris_magnetic_rotation(
+    vel: np.ndarray,
+    vel_z: np.ndarray,
+    charge: np.ndarray,
+    mass: np.ndarray,
+    b_field: np.ndarray,
+    dt: float,
+) -> np.ndarray:
+    """
+    Energy-conserving 3D Boris velocity rotation in magnetic field B.
+    Updates `vel` (vx, vy) and `vel_z` (vz) in place and returns dv (shape (N, 3)).
+    """
+    if len(vel) == 0:
+        return np.zeros((0, 3), dtype=float)
+    v_before = np.column_stack((vel[:, 0], vel[:, 1], vel_z))
+    qm_half_dt = (charge / np.maximum(mass, 1e-12)) * (0.5 * float(dt))
+    t_vec = b_field * qm_half_dt[:, None]
+    t2 = np.sum(t_vec * t_vec, axis=1, keepdims=True)
+    s_vec = (2.0 * t_vec) / (1.0 + t2)
+
+    v_prime = v_before + np.cross(v_before, t_vec)
+    v_after = v_before + np.cross(v_prime, s_vec)
+
+    vel[:, 0] = v_after[:, 0]
+    vel[:, 1] = v_after[:, 1]
+    vel_z[:] = v_after[:, 2]
+    return v_after - v_before
+
+
+
+def evaluate_magnetic_mirror_and_faraday_force(
+    pts_world: np.ndarray,
+    vel: np.ndarray,
+    vel_z: np.ndarray,
+    mass: np.ndarray,
+    hull_center: np.ndarray,
+    hull_angle: float,
+    phase: float,
+    wavelength: float,
+    hull_geom: dict,
+    mag_mode: str,
+    b_strength: float,
+    b_mod_depth: float,
+    b_soft: float = 0.25,
+    mirror_gain: float = 1.0,
+    faraday_gain: float = 0.0,
+    is_jellyfish: bool = False,
+    mode: str = "Peristaltic — worm wave",
+    amplitude: float = 0.0,
+    sharpness: float = 0.0,
+) -> np.ndarray:
+    """
+    Computes the 2D diamagnetic mirror force F_mirror = -mu * grad(|B|) plus
+    the traveling-wave Faraday/ponderomotive push along the stern axis (+x_loc).
+    Conserves total linear & angular momentum when paired with exact recoil on the hull.
+    """
+    if len(pts_world) == 0:
+        return np.zeros((0, 2), dtype=float)
+    b0 = evaluate_magnetic_field(
+        pts_world, hull_center, hull_angle, phase, wavelength, hull_geom,
+        mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness,
+    )
+    b_mag = np.linalg.norm(b0, axis=1)
+
+    h = 0.04
+    dx = np.array([h, 0.0])
+    dy = np.array([0.0, h])
+    bxp = np.linalg.norm(evaluate_magnetic_field(pts_world + dx, hull_center, hull_angle, phase, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+    bxm = np.linalg.norm(evaluate_magnetic_field(pts_world - dx, hull_center, hull_angle, phase, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+    byp = np.linalg.norm(evaluate_magnetic_field(pts_world + dy, hull_center, hull_angle, phase, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+    bym = np.linalg.norm(evaluate_magnetic_field(pts_world - dy, hull_center, hull_angle, phase, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+    grad_b = np.column_stack(((bxp - bxm) / (2.0 * h), (byp - bym) / (2.0 * h)))
+
+    v3 = np.column_stack((vel[:, 0], vel[:, 1], vel_z))
+    b_hat = b0 / np.maximum(b_mag[:, None], 1e-12)
+    v_par = np.sum(v3 * b_hat, axis=1)
+    v_perp2 = np.maximum(0.0, np.sum(v3 * v3, axis=1) - v_par * v_par)
+
+    mu = (0.5 * mass * v_perp2) / (b_mag + float(b_soft))
+    f_total = -float(mirror_gain) * mu[:, None] * grad_b
+
+    if faraday_gain > 0.0:
+        dphi = 0.05
+        bp = np.linalg.norm(evaluate_magnetic_field(pts_world, hull_center, hull_angle, phase + dphi, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+        bm = np.linalg.norm(evaluate_magnetic_field(pts_world, hull_center, hull_angle, phase - dphi, wavelength, hull_geom, mag_mode, b_strength, b_mod_depth, is_jellyfish=is_jellyfish, mode=mode, amplitude=amplitude, sharpness=sharpness), axis=1)
+        db_dphi = (bp - bm) / (2.0 * dphi)
+        aft_unit = [0.0, -1.0] if is_jellyfish else [1.0, 0.0]
+        dir_aft = rotate_2d(np.tile([aft_unit], (len(pts_world), 1)), float(hull_angle))
+        f_far_mag = float(faraday_gain) * mass * (db_dphi ** 2) / (1.0 + b_mag)
+        f_total = f_total + f_far_mag[:, None] * dir_aft
+
+    return f_total
 
 
 # ============================================================
@@ -1491,6 +1973,7 @@ def evaluate_capsule_local_shell(
     sharpness: float = 0.0,
     wavelength: float = DEFAULT_WAVELENGTH_HULL,
     geom: dict = None,
+    modal_q=None,
 ):
     """Evaluates local geometry of the metallic capsule with outer margin covering surface dipoles."""
     g = geom if geom is not None else get_hull_geom(False)
@@ -1502,11 +1985,18 @@ def evaluate_capsule_local_shell(
     mode_fish = _mode_blend(mode)
     stingray_mode = _is_stingray_mode(mode)
     peristaltic_mode = _is_peristaltic_mode(mode)
-    y_center, _, dr, _, _, _ = _evaluate_bacterium_deformation(
-        ship_x_norm, phase, float(amplitude), mode_fish, sharpness=sharpness,
-        wavelength=wavelength, stingray_mode=stingray_mode,
-        peristaltic_mode=peristaltic_mode, hull_length=g["length"],
-    )
+    if modal_q is not None:
+        y_center, dr = _evaluate_modal_hull_deformation(
+            ship_x_norm, float(modal_q[0]), float(modal_q[1]), mode_fish,
+            wavelength=wavelength, stingray_mode=stingray_mode,
+            peristaltic_mode=peristaltic_mode,
+        )
+    else:
+        y_center, _, dr, _, _, _ = _evaluate_bacterium_deformation(
+            ship_x_norm, phase, float(amplitude), mode_fish, sharpness=sharpness,
+            wavelength=wavelength, stingray_mode=stingray_mode,
+            peristaltic_mode=peristaltic_mode, hull_length=g["length"],
+        )
     visual_margin = SURFACE_DIPOLE_OFFSET * 0.5 + 0.012
     r_prof = np.maximum(
         0.005,
@@ -2076,13 +2566,22 @@ def run_simulation(
     charge_mod_depth: float = 1.0,
     pos_phase_shift: float = 0.40,
     nose_pos_suppress: float = 0.75,
+    mag_mode: str = "Off",
+    b_strength: float = 0.0,
+    b_mod_depth: float = 0.8,
+    show_mag_field: bool = False,
+    deform_with_hull: bool = True,
+    passive_resonator: bool = False,
+    res_omega_ratio: float = 0.5,
+    res_damping: float = 0.25,
+    res_mass_frac: float = 0.35,
 ):
     """Integrates the coupled 'medium + ship/bacterium' trajectory."""
     hull_geom = get_hull_geom(bool(show_internal_cutaway), hull_shape=hull_shape)
     no_pitch = bool(disable_pitch_rotation)
     # Lateral axis: horizontal (X=0) for jellyfish, vertical (Y=1) for all other modes
     lock_lateral_axis = (0 if _mode_blend(mode) < 0.5 else 1) if no_pitch else None
-    amplitude = float(np.clip(amplitude, 0.0, MAX_AMPLITUDE))
+    amplitude = float(np.clip(amplitude, 0.0, MAX_AMPLITUDE)) if bool(deform_with_hull) else 0.0
     wavelength = float(np.clip(wavelength, 0.25, 2.0))
     n_hull_nodes = max(0, int(round(HULL_NODES_BASE * float(surface_density))))
     damping_coeff = float(np.clip(damping_val, 0.0, 1.0))
@@ -2137,6 +2636,21 @@ def run_simulation(
     phase = 0.0
     surf_weight = 1.0 if n_hull_nodes > 0 else 0.0
 
+    use_resonator = bool(passive_resonator) and bool(deform_with_hull)
+    res_q1 = res_q2 = res_dq1 = res_dq2 = 0.0
+    res_omega_0 = max(0.05, float(res_omega_ratio)) * 2.0 * np.pi * max(float(frequency), 1e-4)
+    res_zeta = float(np.clip(res_damping, 0.02, 2.0))
+    res_m_eff = max(hull_mass * float(np.clip(res_mass_frac, 0.05, 5.0)), 1.0)
+    if _is_peristaltic_mode(mode):
+        res_q_max = 0.09 * MAX_AMPLITUDE
+        res_amp_scale = 0.09
+    elif _mode_blend(mode) < 0.5:
+        res_q_max = 0.22 * MAX_AMPLITUDE
+        res_amp_scale = 0.22
+    else:
+        res_q_max = 0.16 * MAX_AMPLITUDE
+        res_amp_scale = 0.16
+
     pvdf_state = None
     collision_nodes = max(n_hull_nodes, 140)
     hull_pos0, hull_ions0, _, _, _, _ = make_hull_nodes(
@@ -2153,11 +2667,24 @@ def run_simulation(
     pos, vel, charge, mass, species = initialize_medium(
         effective_pairs, seed, medium_temp_val, flow_vx=flow_vx, hull_poly=hull_pos0
     )
+    mag_mode_key = _parse_mag_mode(mag_mode)
+    b_strength_val = float(b_strength)
+    b_mod_depth_val = float(np.clip(b_mod_depth, 0.0, 1.0))
+    mag_active = (mag_mode_key != "off") and (abs(b_strength_val) > 1e-12)
+    vel_z = None
+    vz_rng = None
+    if mag_active:
+        vz_rng = np.random.default_rng(int(seed) + 200007)
+        if medium_temp_val > 0.0:
+            v_std_z = np.sqrt(medium_temp_val / np.maximum(mass, 1e-12))
+            vel_z = vz_rng.normal(0.0, 1.0, size=len(pos)) * v_std_z
+        else:
+            vel_z = np.zeros(len(pos), dtype=float)
 
     n_trails = min(24, len(pos))
     trails_buf = [[pos[k].copy()] for k in range(n_trails)]
 
-    cfd_enabled = cfd_vis_mode != "Off"
+    cfd_enabled = cfd_vis_mode not in ("Off", "MHD Reconnection")
     is_ion_flow_mode = cfd_vis_mode == "Ion Flow"
     is_ion_cocoon_mode = cfd_vis_mode == "Ion Cocoon"
     is_ion_waves_mode = cfd_vis_mode == "Ion Waves"
@@ -2186,15 +2713,22 @@ def run_simulation(
         phase += 2.0 * np.pi * float(frequency) * DT
 
         # 1. Один расчёт геометрии на весь подшаг + сохранение локальных координат для быстрого поворота
-        hull_pos, hull_ions, hull_elecs, _, run_w, len_scale = make_hull_nodes(
-            mode, phase, float(amplitude), n_hull_nodes,
-            running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
-            sharpness=float(sharpness),
-            wavelength=wavelength,
-            geom=hull_geom,
-            pvdf_state=pvdf_state,
-            dt_step=DT,
-        )
+        if use_resonator:
+            hull_pos, hull_ions, hull_elecs, _, run_w, len_scale = make_hull_nodes_modal(
+                mode, res_q1, res_q2, n_hull_nodes,
+                center_xy=hull_center, hull_angle=hull_angle,
+                wavelength=wavelength, geom=hull_geom,
+            )
+        else:
+            hull_pos, hull_ions, hull_elecs, _, run_w, len_scale = make_hull_nodes(
+                mode, phase, float(amplitude), n_hull_nodes,
+                running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
+                sharpness=float(sharpness),
+                wavelength=wavelength,
+                geom=hull_geom,
+                pvdf_state=pvdf_state,
+                dt_step=DT,
+            )
         if n_hull_nodes > 0:
             base_hull_local = rotate_2d(hull_pos - hull_center[None, :], -hull_angle)
             base_ions_local = rotate_2d(hull_ions - hull_center[None, :], -hull_angle)
@@ -2204,13 +2738,20 @@ def run_simulation(
             geom_hull_pos = hull_pos
             curr_geom_local = base_hull_local
         else:
-            geom_hull_pos = make_hull_nodes(
-                mode, phase, float(amplitude), collision_nodes,
-                running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
-                sharpness=float(sharpness),
-                wavelength=wavelength,
-                geom=hull_geom,
-            )[0]
+            if use_resonator:
+                geom_hull_pos = make_hull_nodes_modal(
+                    mode, res_q1, res_q2, collision_nodes,
+                    center_xy=hull_center, hull_angle=hull_angle,
+                    wavelength=wavelength, geom=hull_geom,
+                )[0]
+            else:
+                geom_hull_pos = make_hull_nodes(
+                    mode, phase, float(amplitude), collision_nodes,
+                    running_charges=False, center_xy=hull_center, hull_angle=hull_angle,
+                    sharpness=float(sharpness),
+                    wavelength=wavelength,
+                    geom=hull_geom,
+                )[0]
             curr_geom_local = rotate_2d(minimum_image(geom_hull_pos - hull_center[None, :]), -hull_angle)
 
         v_deform_local = (curr_geom_local - prev_geom_local) / max(DT, 1e-12)
@@ -2254,12 +2795,93 @@ def run_simulation(
                 hull_force[lock_lateral_axis] = 0.0
             hull_torque = 0.0 if no_pitch else t_react
 
+            # Обновление пассивного 2-модового резонатора реальными нормальными силами частиц
+            if use_resonator and len(pos) > 0:
+                f_on_nodes_res, _ = compute_hull_node_forces(
+                    pos, species, charge, hull_ions, hull_elecs, surf_weight,
+                    wave_coords=wave_coords_nodes, wave_phase=phase, wavelength=wavelength,
+                    mod_depth=charge_mod_depth, pos_phase_shift=pos_phase_shift,
+                    nose_pos_suppress=nose_pos_suppress, is_jellyfish=is_jellyfish,
+                )
+                f_nodes_loc = rotate_2d(f_on_nodes_res, -hull_angle)
+                s_nd = np.clip(wave_coords_nodes, 0.0, 1.0)
+                x_n_nd = 2.0 * s_nd - 1.0
+                k_res = _wavelength_to_k(wavelength)
+                if _is_peristaltic_mode(mode):
+                    env_nd = np.maximum(0.0, 1.0 - x_n_nd ** 2)
+                    side_nd = np.where(base_hull_local[:, 1] >= 0.0, 1.0, -1.0)
+                    f_proj = f_nodes_loc[:, 1] * side_nd
+                elif _mode_blend(mode) < 0.5:
+                    env_nd = np.maximum(0.0, 1.0 - x_n_nd ** 2)
+                    f_proj = f_nodes_loc[:, 1]
+                elif _is_stingray_mode(mode):
+                    env_nd = np.ones_like(s_nd) / np.sqrt(max(k_res / (2.0 * np.pi), 1.0))
+                    f_proj = f_nodes_loc[:, 1]
+                else:
+                    env_nd = np.maximum(0.0, s_nd) ** 1.35
+                    f_proj = f_nodes_loc[:, 1]
+
+                Q1 = float(np.sum(f_proj * env_nd * np.cos(k_res * s_nd)))
+                Q2 = float(np.sum(f_proj * env_nd * np.sin(k_res * s_nd)))
+                a1 = (Q1 - 2.0 * res_zeta * res_m_eff * res_omega_0 * res_dq1 - res_m_eff * (res_omega_0 ** 2) * res_q1) / res_m_eff
+                a2 = (Q2 - 2.0 * res_zeta * res_m_eff * res_omega_0 * res_dq2 - res_m_eff * (res_omega_0 ** 2) * res_q2) / res_m_eff
+                res_dq1 += a1 * DT
+                res_dq2 += a2 * DT
+                res_q1 += res_dq1 * DT
+                res_q2 += res_dq2 * DT
+                q_mag_cur = float(np.hypot(res_q1, res_q2))
+                if q_mag_cur > res_q_max:
+                    sc_r = res_q_max / q_mag_cur
+                    res_q1 *= sc_r; res_q2 *= sc_r; res_dq1 *= sc_r; res_dq2 *= sc_r
+
         # B -> A -> O -> A (интегратор BAOAB)
+        if mag_active and len(pos) > 0:
+            f_mir_1 = evaluate_magnetic_mirror_and_faraday_force(
+                pos, vel, vel_z, mass, hull_center, hull_angle, phase, wavelength,
+                hull_geom, mag_mode_key, b_strength_val, b_mod_depth_val,
+                is_jellyfish=is_jellyfish,
+                mode=mode, amplitude=float(amplitude), sharpness=float(sharpness),
+            )
+            force += f_mir_1
+            f_mir_react_1 = -np.sum(f_mir_1, axis=0)
+            if lock_lateral_axis is not None:
+                f_mir_react_1[lock_lateral_axis] = 0.0
+            hull_force = hull_force + f_mir_react_1
+            if not no_pitch:
+                r_m1 = minimum_image(pos - hull_center[None, :])
+                hull_torque -= float(np.sum(r_m1[:, 0] * f_mir_1[:, 1] - r_m1[:, 1] * f_mir_1[:, 0]))
         vel += 0.5 * (force / mass[:, None]) * DT
+        if mag_active and len(pos) > 0:
+            b_part_1 = evaluate_magnetic_field(
+                pos, hull_center, hull_angle, phase, wavelength, hull_geom,
+                mag_mode_key, b_strength_val, b_mod_depth_val,
+                is_jellyfish=is_jellyfish,
+                mode=mode, amplitude=float(amplitude), sharpness=float(sharpness),
+            )
+            dv_b1 = boris_magnetic_rotation(vel, vel_z, charge, mass, b_part_1, 0.5 * DT)
+            if (not is_wind_tunnel) and hull_mass > 1e-12:
+                dp_p1 = mass[:, None] * dv_b1[:, :2]
+                dp_h1 = -np.sum(dp_p1, axis=0)
+                if lock_lateral_axis is not None:
+                    dp_h1[lock_lateral_axis] = 0.0
+                hull_vel = hull_vel + dp_h1 / hull_mass
+                if not no_pitch:
+                    r_b1 = minimum_image(pos - hull_center[None, :])
+                    dL_h1 = -float(np.sum(r_b1[:, 0] * dp_p1[:, 1] - r_b1[:, 1] * dp_p1[:, 0]))
+                    hull_omega = float(hull_omega + dL_h1 / max(hull_inertia, 1e-6))
         pos = pos + 0.5 * vel * DT
         _apply_medium_heat_source(
             vel, mass, medium_temp_val, damping_coeff, heat_rng, DT, flow_drift_vx=flow_vx
         )
+        if mag_active and len(vel_z) > 0:
+            gamma_z = MEDIUM_THERMAL_COUPLING + (float(damping_coeff) / np.maximum(mass, 1e-12))
+            c_z = np.exp(-gamma_z * DT)
+            if medium_temp_val > 0.0:
+                sigma_z = np.sqrt(np.maximum(0.0, 1.0 - c_z * c_z))
+                v_t_z = np.sqrt(medium_temp_val / np.maximum(mass, 1e-12))
+                vel_z = c_z * vel_z + sigma_z * vz_rng.normal(0.0, 1.0, size=len(vel_z)) * v_t_z
+            else:
+                vel_z = c_z * vel_z
         pos = pos + 0.5 * vel * DT
                 
         if len(pos) > 0:
@@ -2274,6 +2896,10 @@ def run_simulation(
                     )
                     vel[wrapped_x, 0] = flow_vx + v_th_new[:, 0]
                     vel[wrapped_x, 1] = v_th_new[:, 1]
+                    if mag_active:
+                        vel_z[wrapped_x] = vz_rng.normal(0.0, 1.0, size=n_resp) * np.sqrt(
+                            max(0.0, medium_temp_val) / np.maximum(mass[wrapped_x], 1e-12)
+                        )
                     for k_idx in np.where(wrapped_x)[0]:
                         if k_idx < n_trails:
                             trails_buf[k_idx].clear()
@@ -2289,6 +2915,10 @@ def run_simulation(
                         medium_temp_val, mass[wrapped_any]
                     )
                     vel[wrapped_any] = v_th_new
+                    if mag_active:
+                        vel_z[wrapped_any] = vz_rng.normal(0.0, 1.0, size=n_resp) * np.sqrt(
+                            max(0.0, medium_temp_val) / np.maximum(mass[wrapped_any], 1e-12)
+                        )
                     for k_idx in np.where(wrapped_any)[0]:
                         if k_idx < n_trails:
                             trails_buf[k_idx].clear()
@@ -2376,6 +3006,39 @@ def run_simulation(
                 hull_force2[lock_lateral_axis] = 0.0
             hull_torque2 = 0.0 if no_pitch else t_react2
 
+        if mag_active and len(pos) > 0:
+            b_part_2 = evaluate_magnetic_field(
+                pos, hull_center, hull_angle, phase, wavelength, hull_geom,
+                mag_mode_key, b_strength_val, b_mod_depth_val,
+                is_jellyfish=is_jellyfish,
+                mode=mode, amplitude=float(amplitude), sharpness=float(sharpness),
+            )
+            dv_b2 = boris_magnetic_rotation(vel, vel_z, charge, mass, b_part_2, 0.5 * DT)
+            if (not is_wind_tunnel) and hull_mass > 1e-12:
+                dp_p2 = mass[:, None] * dv_b2[:, :2]
+                dp_h2 = -np.sum(dp_p2, axis=0)
+                if lock_lateral_axis is not None:
+                    dp_h2[lock_lateral_axis] = 0.0
+                hull_vel = hull_vel + dp_h2 / hull_mass
+                if not no_pitch:
+                    r_b2 = minimum_image(pos - hull_center[None, :])
+                    dL_h2 = -float(np.sum(r_b2[:, 0] * dp_p2[:, 1] - r_b2[:, 1] * dp_p2[:, 0]))
+                    hull_omega = float(hull_omega + dL_h2 / max(hull_inertia, 1e-6))
+        if mag_active and len(pos) > 0:
+            f_mir_2 = evaluate_magnetic_mirror_and_faraday_force(
+                pos, vel, vel_z, mass, hull_center, hull_angle, phase, wavelength,
+                hull_geom, mag_mode_key, b_strength_val, b_mod_depth_val,
+                is_jellyfish=is_jellyfish,
+                mode=mode, amplitude=float(amplitude), sharpness=float(sharpness),
+            )
+            force2 += f_mir_2
+            f_mir_react_2 = -np.sum(f_mir_2, axis=0)
+            if lock_lateral_axis is not None:
+                f_mir_react_2[lock_lateral_axis] = 0.0
+            hull_force2 = hull_force2 + f_mir_react_2
+            if not no_pitch:
+                r_m2 = minimum_image(pos - hull_center[None, :])
+                hull_torque2 -= float(np.sum(r_m2[:, 0] * f_mir_2[:, 1] - r_m2[:, 1] * f_mir_2[:, 0]))
         vel += 0.5 * (force2 / mass[:, None]) * DT
 
         if is_wind_tunnel:
@@ -2462,6 +3125,7 @@ def run_simulation(
             )
 
             phi_frame = None
+            solid_phi = None
             if show_dynamic_field:
                 solid_phi = _phi_solid_mask(geom_hull_pos % np.array([BOX_X, BOX_Y]), hull_center)
                 phi_frame = compute_electric_potential_grid(
@@ -2476,6 +3140,24 @@ def run_simulation(
                     solid_phi,
                     softening=COULOMB_SOFTENING,
                 )
+
+            b_vec_frame = None
+            b_mag_frame = None
+            if bool(show_mag_field) and mag_active:
+                if solid_phi is None:
+                    solid_phi = _phi_solid_mask(geom_hull_pos % np.array([BOX_X, BOX_Y]), hull_center)
+                b_grid = evaluate_magnetic_field(
+                    _PHI_PTS, hull_center, hull_angle, phase, wavelength, hull_geom,
+                    mag_mode_key, b_strength_val, b_mod_depth_val,
+                    is_jellyfish=is_jellyfish,
+                    mode=mode, amplitude=float(amplitude), sharpness=float(sharpness),
+                ).reshape(PHI_NY, PHI_NX, 3)
+                b_grid[solid_phi] = np.nan
+                b_vec_frame = b_grid[..., :2].astype(np.float32)
+                if mag_mode_key == "magnetosonic":
+                    b_mag_frame = b_grid[..., 2].astype(np.float32)
+                else:
+                    b_mag_frame = np.linalg.norm(b_grid, axis=2).astype(np.float32)
 
             field_frame, vmin_f, vmax_f = None, 0.0, 1.0
             if cfd_enabled:
@@ -2510,6 +3192,8 @@ def run_simulation(
 
             trajectory.append({
                 "phase": phase,
+                "modal_q": (res_q1, res_q2) if use_resonator else None,
+                "res_amp": float(np.hypot(res_q1, res_q2)) if use_resonator else 0.0,
                 "hull_center": hull_center.copy(),
                 "hull_angle": 0.0 if no_pitch else float(hull_angle),
                 "hull_pos": (geom_hull_pos % np.array([BOX_X, BOX_Y])).copy(),
@@ -2521,12 +3205,520 @@ def run_simulation(
                 "pos": pos.copy(),
                 "trails": [np.array(tr) for tr in trails_buf],
                 "phi": phi_frame,
+                "B_vec": b_vec_frame,
+                "B_mag": b_mag_frame,
                 "field": field_frame,
                 "vmin": vmin_f,
                 "vmax": vmax_f,
             })
 
     return trajectory
+
+
+
+# ============================================================
+# PART 3B: 2D COMPRESSIBLE RESISTIVE MHD (RECONNECTION & PLASMOIDS)
+# ============================================================
+
+MHD_GAMMA = 5.0 / 3.0
+MHD_NX, MHD_NY = 80, 45  # 16:9 grid matching main domain aspect ratio
+
+MHD_ENV_PRESETS = {
+    "MPD-сопло (10¹⁴ см⁻³, 50 мТл)": {
+        "rho0": 1.0, "p0": 0.15, "b0": 0.90,
+        "n_cm3": 1e14, "b_si": 5e-2, "L_m": 0.5, "d_i_m": 2.28e-2,
+    },
+    "Геликон / инжекция (10¹² см⁻³, 5 мТл)": {
+        "rho0": 1.0, "p0": 0.40, "b0": 0.65,
+        "n_cm3": 1e12, "b_si": 5e-3, "L_m": 2.0, "d_i_m": 0.228,
+    },
+    "Ионосфера Земли (10⁶ см⁻³, 30 мкТл)": {
+        "rho0": 0.6, "p0": 0.30, "b0": 0.45,
+        "n_cm3": 1e6, "b_si": 3e-5, "L_m": 500.0, "d_i_m": 228.0,
+    },
+    "LISM / LIC (0.3 см⁻³, 0.3 нТл)": {
+        "rho0": 0.3, "p0": 0.90, "b0": 0.22,
+        "n_cm3": 0.3, "b_si": 3e-10, "L_m": 500.0, "d_i_m": 4.16e5,
+    },
+}
+DEFAULT_MHD_ENV = "MPD-сопло (10¹⁴ см⁻³, 50 мТл)"
+
+MHD_RECONN_CMAP = LinearSegmentedColormap.from_list(
+    "mhd_reconnection_jz",
+    [
+        (0.00, "#02040a"),
+        (0.18, "#0f172a"),
+        (0.38, "#1d4ed8"),
+        (0.58, "#06b6d4"),
+        (0.76, "#e879f9"),
+        (0.90, "#fde047"),
+        (1.00, "#ffffff"),
+    ],
+    N=256,
+)
+MHD_RECONN_CMAP.set_bad(color="#02040a")
+
+
+def _mhd_mode_key(mode: str) -> str:
+    if _mode_blend(mode) < 0.5:
+        return "jellyfish"
+    if _is_peristaltic_mode(mode):
+        return "peristaltic"
+    if _is_stingray_mode(mode):
+        return "stingray"
+    return "fish"
+
+
+def _mhd_fast_speed(rho, p, bx, by, bn):
+    cs2 = np.maximum(MHD_GAMMA * p / np.maximum(rho, 1e-8), 1e-8)
+    va2 = (bx * bx + by * by) / np.maximum(rho, 1e-8)
+    van2 = (bn * bn) / np.maximum(rho, 1e-8)
+    s = cs2 + va2
+    disc = np.maximum(0.0, s * s - 4.0 * cs2 * van2)
+    return np.sqrt(0.5 * (s + np.sqrt(disc)))
+
+
+def _mhd_prim_to_cons(rho, vx, vy, p, bx, by):
+    et = p / (MHD_GAMMA - 1.0) + 0.5 * rho * (vx * vx + vy * vy) + 0.5 * (bx * bx + by * by)
+    return np.stack([rho, rho * vx, rho * vy, et, bx, by], axis=0)
+
+
+def _mhd_cons_to_prim(U, rho_floor=1e-4, p_floor=1e-4):
+    rho = np.maximum(U[0], rho_floor)
+    vx = U[1] / rho
+    vy = U[2] / rho
+    bx = U[4]
+    by = U[5]
+    p = np.maximum((U[3] - 0.5 * rho * (vx * vx + vy * vy) - 0.5 * (bx * bx + by * by)) * (MHD_GAMMA - 1.0), p_floor)
+    return rho, vx, vy, p, bx, by
+
+
+def _mhd_flux_x(U):
+    rho, vx, vy, p, bx, by = _mhd_cons_to_prim(U)
+    ptot = p + 0.5 * (bx * bx + by * by)
+    vb = vx * bx + vy * by
+    return np.stack([
+        rho * vx,
+        rho * vx * vx + ptot - bx * bx,
+        rho * vx * vy - bx * by,
+        (U[3] + ptot) * vx - bx * vb,
+        np.zeros_like(bx),
+        vx * by - vy * bx,
+    ], axis=0)
+
+
+def _mhd_flux_y(U):
+    rho, vx, vy, p, bx, by = _mhd_cons_to_prim(U)
+    ptot = p + 0.5 * (bx * bx + by * by)
+    vb = vx * bx + vy * by
+    return np.stack([
+        rho * vy,
+        rho * vx * vy - by * bx,
+        rho * vy * vy + ptot - by * by,
+        (U[3] + ptot) * vy - by * vb,
+        vy * bx - vx * by,
+        np.zeros_like(by),
+    ], axis=0)
+
+
+def _mhd_rusanov_step(U, dx, dy, dt, periodic: bool = False):
+    pad_mode = "wrap" if periodic else "edge"
+    Ux_pad = np.pad(U, ((0, 0), (1, 1), (0, 0)), mode=pad_mode)
+    Fx_pad = _mhd_flux_x(Ux_pad)
+    rho_p, vx_p, vy_p, p_p, bx_p, by_p = _mhd_cons_to_prim(Ux_pad)
+    cfx = np.abs(vx_p) + _mhd_fast_speed(rho_p, p_p, bx_p, by_p, bx_p)
+    amax_x = np.maximum(cfx[:-1, :], cfx[1:, :])
+    Fx = 0.5 * (Fx_pad[:, :-1, :] + Fx_pad[:, 1:, :]) - 0.5 * amax_x[None] * (Ux_pad[:, 1:, :] - Ux_pad[:, :-1, :])
+
+    Uy_pad = np.pad(U, ((0, 0), (0, 0), (1, 1)), mode=pad_mode)
+    Fy_pad = _mhd_flux_y(Uy_pad)
+    rho_p, vx_p, vy_p, p_p, bx_p, by_p = _mhd_cons_to_prim(Uy_pad)
+    cfy = np.abs(vy_p) + _mhd_fast_speed(rho_p, p_p, bx_p, by_p, by_p)
+    amax_y = np.maximum(cfy[:, :-1], cfy[:, 1:])
+    Fy = 0.5 * (Fy_pad[:, :, :-1] + Fy_pad[:, :, 1:]) - 0.5 * amax_y[None] * (Uy_pad[:, :, 1:] - Uy_pad[:, :, :-1])
+
+    return U - (dt / dx) * (Fx[:, 1:, :] - Fx[:, :-1, :]) - (dt / dy) * (Fy[:, :, 1:] - Fy[:, :, :-1])
+
+
+def _mhd_resistive_and_clean(U, psi, dx, dy, dt, eta, ch, periodic: bool = False):
+    pad_mode = "wrap" if periodic else "edge"
+    bx, by = U[4], U[5]
+    bx_p = np.pad(bx, 1, mode=pad_mode)
+    by_p = np.pad(by, 1, mode=pad_mode)
+    jz = (by_p[2:, 1:-1] - by_p[:-2, 1:-1]) / (2.0 * dx) - (bx_p[1:-1, 2:] - bx_p[1:-1, :-2]) / (2.0 * dy)
+    if eta > 0.0:
+        lap_bx = (bx_p[2:, 1:-1] - 2.0 * bx + bx_p[:-2, 1:-1]) / (dx * dx) + (bx_p[1:-1, 2:] - 2.0 * bx + bx_p[1:-1, :-2]) / (dy * dy)
+        lap_by = (by_p[2:, 1:-1] - 2.0 * by + by_p[:-2, 1:-1]) / (dx * dx) + (by_p[1:-1, 2:] - 2.0 * by + by_p[1:-1, :-2]) / (dy * dy)
+        dbx = dt * eta * lap_bx
+        dby = dt * eta * lap_by
+        # Exact midpoint magnetic-energy balance so internal energy increases strictly by dt * eta * jz^2
+        U[4] += dbx
+        U[5] += dby
+        U[3] += dt * eta * (jz * jz) + (bx * dbx + by * dby) + 0.5 * (dbx * dbx + dby * dby)
+
+    divB = (bx_p[2:, 1:-1] - bx_p[:-2, 1:-1]) / (2.0 * dx) + (by_p[1:-1, 2:] - by_p[1:-1, :-2]) / (2.0 * dy)
+    psi_p = np.pad(psi, 1, mode=pad_mode)
+    dpsi_dx = (psi_p[2:, 1:-1] - psi_p[:-2, 1:-1]) / (2.0 * dx)
+    dpsi_dy = (psi_p[1:-1, 2:] - psi_p[1:-1, :-2]) / (2.0 * dy)
+    dbx_c = -dt * dpsi_dx
+    dby_c = -dt * dpsi_dy
+    bx_cur, by_cur = U[4], U[5]
+    U[4] += dbx_c
+    U[5] += dby_c
+    U[3] += (bx_cur * dbx_c + by_cur * dby_c) + 0.5 * (dbx_c * dbx_c + dby_c * dby_c)
+    damp = float(np.exp(-dt * (ch / 0.18)))
+    psi_new = (psi - dt * (ch * ch) * divB) * damp
+    return U, psi_new, jz
+
+
+def _interp_trajectory_state(trajectory, frac_idx: float):
+    """Linearly interpolates ship center (MIC-safe), angle, and wave phase from `trajectory`."""
+    n = len(trajectory)
+    if n == 0:
+        return np.array([HULL_INIT_X, HULL_INIT_Y], dtype=float), 0.0, 0.0
+    if n == 1 or frac_idx <= 0.0:
+        st0 = trajectory[0]
+        return np.asarray(st0["hull_center"], dtype=float), float(st0["hull_angle"]), float(st0["phase"])
+    if frac_idx >= n - 1:
+        st1 = trajectory[-1]
+        return np.asarray(st1["hull_center"], dtype=float), float(st1["hull_angle"]), float(st1["phase"])
+
+    i0 = int(np.floor(frac_idx))
+    i1 = min(i0 + 1, n - 1)
+    a = frac_idx - i0
+    c0 = np.asarray(trajectory[i0]["hull_center"], dtype=float)
+    c1 = np.asarray(trajectory[i1]["hull_center"], dtype=float)
+    dc = minimum_image(c1 - c0)
+    center = (c0 + a * dc) % np.array([BOX_X, BOX_Y])
+
+    ang0 = float(trajectory[i0]["hull_angle"])
+    ang1 = float(trajectory[i1]["hull_angle"])
+    dang = (ang1 - ang0 + np.pi) % (2.0 * np.pi) - np.pi
+    angle = ang0 + a * dang
+
+    ph0 = float(trajectory[i0]["phase"])
+    ph1 = float(trajectory[i1]["phase"])
+    phase = ph0 + a * (ph1 - ph0)
+    return center, angle, phase
+
+
+def run_mhd_2d_resistive(
+    mode: str,
+    env_name: str = DEFAULT_MHD_ENV,
+    eta: float = 0.025,
+    amp_b: float = 1.5,
+    amp_f: float = 0.8,
+    n_frames: int = 80,
+    v_inflow: float = 0.25,
+    nx: int = MHD_NX,
+    ny: int = MHD_NY,
+    return_frames: bool = True,
+    trajectory: list = None,
+    hull_geom: dict = None,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    is_wind_tunnel: bool = False,
+):
+    """
+    Runs a 2D compressible resistive MHD simulation on the exact world domain
+    [0, BOX_X] x [0, BOX_Y]. When `trajectory` is provided, the forcing region
+    tracks the ship's live center, pitch angle, size, and wave phase in real time.
+    Magnetic driving is derived from a vector potential A_z so div(B) is preserved.
+    """
+    preset = MHD_ENV_PRESETS.get(env_name, MHD_ENV_PRESETS[DEFAULT_MHD_ENV])
+    rho0, p0, b0 = float(preset["rho0"]), float(preset["p0"]), float(preset["b0"])
+    beta = p0 / max(0.5 * b0 * b0, 1e-12)
+    di_over_L = float(preset["d_i_m"]) / max(float(preset["L_m"]), 1e-12)
+    mode_key = _mhd_mode_key(mode)
+    g = hull_geom if hull_geom is not None else get_hull_geom(False)
+    half_L = max(float(g.get("half_len", HULL_HALF_LEN)), 0.1)
+    r_max = max(float(g.get("r_max", HULL_R_MAX)), 0.05)
+
+    has_traj = (trajectory is not None) and (len(trajectory) > 0)
+    periodic = (not is_wind_tunnel) if has_traj else False
+    eff_v_inflow = float(v_inflow) if is_wind_tunnel or (not has_traj) else 0.0
+    pad_mode = "wrap" if periodic else "edge"
+
+    x_min, x_max = 0.0, BOX_X
+    y_min, y_max = 0.0, BOX_Y
+    dx = (x_max - x_min) / nx
+    dy = (y_max - y_min) / ny
+    xs = x_min + (np.arange(nx) + 0.5) * dx
+    ys = y_min + (np.arange(ny) + 0.5) * dy
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+
+    rho = np.full((nx, ny), rho0)
+    vx = np.full((nx, ny), eff_v_inflow)
+    vy = np.zeros((nx, ny))
+    p = np.full((nx, ny), p0)
+    bx = np.full((nx, ny), b0)
+    by = np.zeros((nx, ny))
+    U = _mhd_prim_to_cons(rho, vx, vy, p, bx, by)
+    psi = np.zeros((nx, ny))
+
+    n_out = max(1, int(n_frames))
+    if has_traj:
+        n_out = len(trajectory)
+        t_end = 3.6 * (n_out / 80.0)
+        t_end = float(np.clip(t_end, 1.5, 12.0))
+    else:
+        t_end = 3.6
+    dt_frame = t_end / n_out
+    t = 0.0
+    next_frame_t = 0.0
+    frames = []
+    f_tot_log, f_gas_log, f_mag_log = [], [], []
+    jz_peak_log = []
+    divb_peak_log = []
+    t_avg_start = min(1.2, 0.33 * t_end)
+    eta_val = max(0.0, float(eta))
+    amp_b_val = max(0.0, float(amp_b))
+    amp_f_val = max(0.0, float(amp_f))
+
+    omega_fallback = 2.0 * np.pi * 1.15
+    k_spatial = _wavelength_to_k(wavelength)
+    k_world = k_spatial / max(2.0 * half_L, 0.2)
+    sig_y_hull = max(r_max * 1.35, 0.16)
+    sig_x_hull = max(half_L * 0.96, 0.35)
+    ctrl_hx = min(half_L * 1.35, 0.44 * BOX_X)
+    ctrl_hy = min(max(r_max * 3.8, 0.72), 0.44 * BOX_Y)
+
+    def _local_ship_coords(center_xy, angle_rad):
+        d_x = X - float(center_xy[0])
+        d_y = Y - float(center_xy[1])
+        if periodic:
+            d_x -= BOX_X * np.round(d_x / BOX_X)
+            d_y -= BOX_Y * np.round(d_y / BOX_Y)
+        c = np.cos(-float(angle_rad))
+        s = np.sin(-float(angle_rad))
+        x_loc = d_x * c - d_y * s
+        y_loc = d_x * s + d_y * c
+        return x_loc, y_loc
+
+    def _build_env(x_loc, y_loc):
+        if mode_key == "jellyfish":
+            env_f = np.exp(-((x_loc / max(r_max * 1.15, 0.18)) ** 2)) * np.exp(-((y_loc / max(half_L * 0.85, 0.32)) ** 4))
+            s_y = np.abs(y_loc) / max(half_L * 0.9, 0.35)
+        elif mode_key == "fish":
+            s_x = np.clip((x_loc + half_L) / max(2.0 * half_L, 0.2), 0.0, 1.0)
+            env_f = np.exp(-((y_loc / sig_y_hull) ** 2)) * (0.25 + 0.75 * s_x ** 1.3) * np.exp(-((x_loc / sig_x_hull) ** 4))
+            s_y = y_loc / sig_y_hull
+        elif mode_key == "stingray":
+            env_f = np.exp(-((y_loc / sig_y_hull) ** 2)) * np.exp(-((x_loc / sig_x_hull) ** 4))
+            s_y = y_loc / sig_y_hull
+        else:  # peristaltic
+            env_f = np.exp(-((y_loc / max(sig_y_hull * 1.1, 0.18)) ** 2)) * np.exp(-((x_loc / sig_x_hull) ** 4))
+            s_y = y_loc / max(sig_y_hull * 1.1, 0.18)
+        return env_f, s_y
+
+    while t < t_end - 1e-9:
+        rho, vx, vy, p, bx, by = _mhd_cons_to_prim(U)
+        cfx = np.abs(vx) + _mhd_fast_speed(rho, p, bx, by, bx)
+        cfy = np.abs(vy) + _mhd_fast_speed(rho, p, bx, by, by)
+        ch = float(max(np.max(cfx), np.max(cfy), 1e-3))
+        dt_hyp = 0.28 * min(dx, dy) / ch
+        dt_res = (0.20 * min(dx, dy) ** 2 / eta_val) if eta_val > 0.0 else 1e9
+        dt = min(dt_hyp, dt_res, t_end - t)
+        if return_frames and len(frames) < n_out:
+            dt = min(dt, max(1e-5, next_frame_t - t)) if t < next_frame_t else dt
+        if dt <= 1e-7:
+            break
+
+        if has_traj:
+            frac_idx = (t / max(t_end, 1e-9)) * max(n_out - 1, 0)
+            hull_c, hull_ang, phase = _interp_trajectory_state(trajectory, frac_idx)
+        else:
+            hull_c = np.array([HULL_INIT_X, HULL_INIT_Y], dtype=float)
+            hull_ang = 0.0
+            phase = omega_fallback * t
+
+        x_loc, y_loc = _local_ship_coords(hull_c, hull_ang)
+        env, s_y = _build_env(x_loc, y_loc)
+
+        # Driving forces (local ship frame) and divergence-free vector potential dA_z
+        if mode_key == "jellyfish":
+            pulse = np.clip(np.sin(phase), 0.0, 1.0) ** 2
+            fx_loc = amp_f_val * env * (0.25 + 0.75 * pulse)
+            fy_loc = -0.35 * amp_f_val * env * np.sign(y_loc) * s_y * np.sin(phase)
+            az_drv = amp_b_val * sig_y_hull * env * (0.55 * pulse + 0.25 * np.sin(phase)) * np.tanh(y_loc / max(sig_y_hull, 0.14))
+        elif mode_key in ("fish", "stingray"):
+            trav = np.sin(phase - k_world * (x_loc + half_L))
+            plug = np.clip(trav, 0.0, 1.0) ** 2
+            fx_loc = amp_f_val * env * plug
+            fy_loc = 0.65 * amp_f_val * env * trav
+            az_drv = amp_b_val * max(half_L * 0.22, 0.16) * env * trav
+        else:  # peristaltic
+            trav = np.sin(phase - k_world * (x_loc + half_L))
+            plug = np.clip(trav, 0.0, 1.0) ** 2
+            fx_loc = amp_f_val * env * plug
+            fy_loc = -0.45 * amp_f_val * env * np.tanh(y_loc / max(sig_y_hull, 0.14)) * trav
+            az_drv = amp_b_val * max(half_L * 0.22, 0.16) * env * plug * np.tanh(y_loc / max(sig_y_hull, 0.14))
+
+        # Rotate forcing vector from ship frame to world frame
+        ca, sa = np.cos(hull_ang), np.sin(hull_ang)
+        fx_drv = fx_loc * ca - fy_loc * sa
+        fy_drv = fx_loc * sa + fy_loc * ca
+
+        # Divergence-free dB = curl(dA_z z_hat) = (dA_z/dy, -dA_z/dx)
+        az_p = np.pad(az_drv, 1, mode=pad_mode)
+        dbx_drv = (az_p[1:-1, 2:] - az_p[1:-1, :-2]) / (2.0 * dy)
+        dby_drv = -(az_p[2:, 1:-1] - az_p[:-2, 1:-1]) / (2.0 * dx)
+
+        U = _mhd_rusanov_step(U, dx, dy, dt, periodic=periodic)
+        U, psi, jz = _mhd_resistive_and_clean(U, psi, dx, dy, dt, eta_val, ch, periodic=periodic)
+
+        # Momentum forcing with exact kinetic energy increment
+        rho_f, vx_f, vy_f, _, bx_f, by_f = _mhd_cons_to_prim(U, rho_floor=0.05 * rho0, p_floor=0.05 * p0)
+        dpx = dt * fx_drv
+        dpy = dt * fy_drv
+        U[1] += dpx
+        U[2] += dpy
+        U[3] += (vx_f * dpx + vy_f * dpy) + 0.5 * (dpx * dpx + dpy * dpy) / rho_f
+
+        # Magnetic driving with exact midpoint magnetic-energy balance (prevents artificial cooling)
+        rate_b = dt * 1.5
+        dbx = rate_b * dbx_drv
+        dby = rate_b * dby_drv
+        U[4] += dbx
+        U[5] += dby
+        U[3] += (bx_f * dbx + by_f * dby) + 0.5 * (dbx * dbx + dby * dby)
+
+        if not periodic:
+            U[0, 0, :] = rho0
+            U[1, 0, :] = rho0 * eff_v_inflow
+            U[2, 0, :] = 0.0
+            U[4, 0, :] = b0
+            U[5, 0, :] = 0.0
+            U[3, 0, :] = p0 / (MHD_GAMMA - 1.0) + 0.5 * rho0 * eff_v_inflow ** 2 + 0.5 * b0 ** 2
+
+        rho_c, vx_c, vy_c, p_c, bx_c, by_c = _mhd_cons_to_prim(U, rho_floor=0.05 * rho0, p_floor=0.05 * p0)
+        U = _mhd_prim_to_cons(rho_c, vx_c, vy_c, p_c, bx_c, by_c)
+        t += dt
+
+        # Moving control box centered on the ship (wrapped periodically if needed)
+        cx_i = int(round((hull_c[0] - x_min) / dx)) % nx
+        cy_j = int(round((hull_c[1] - y_min) / dy)) % ny
+        hx_c = max(2, min(int(round(ctrl_hx / dx)), nx // 2 - 2))
+        hy_c = max(2, min(int(round(ctrl_hy / dy)), ny // 2 - 2))
+
+        if periodic:
+            i_left = (cx_i - hx_c) % nx
+            i_right = (cx_i + hx_c) % nx
+            j_bot = (cy_j - hy_c) % ny
+            j_top = (cy_j + hy_c) % ny
+            j_slice = (np.arange(cy_j - hy_c, cy_j + hy_c + 1) % ny)
+            i_slice = (np.arange(cx_i - hx_c, cx_i + hx_c + 1) % nx)
+        else:
+            i_left = max(1, cx_i - hx_c)
+            i_right = min(nx - 2, cx_i + hx_c)
+            j_bot = max(1, cy_j - hy_c)
+            j_top = min(ny - 2, cy_j + hy_c)
+            j_slice = np.arange(j_bot, j_top + 1)
+            i_slice = np.arange(i_left, i_right + 1)
+
+        def _fx_gas(ix):
+            return np.sum(rho_c[ix, j_slice] * vx_c[ix, j_slice] ** 2 + p_c[ix, j_slice]) * dy
+
+        def _fx_mag(ix):
+            return np.sum(0.5 * (by_c[ix, j_slice] ** 2 - bx_c[ix, j_slice] ** 2)) * dy
+
+        def _fy_gas(jy):
+            return np.sum(rho_c[i_slice, jy] * vx_c[i_slice, jy] * vy_c[i_slice, jy]) * dx
+
+        def _fy_mag(jy):
+            return np.sum(-bx_c[i_slice, jy] * by_c[i_slice, jy]) * dx
+
+        fg = float(-(_fx_gas(i_right) - _fx_gas(i_left) + _fy_gas(j_top) - _fy_gas(j_bot)))
+        fm = float(-(_fx_mag(i_right) - _fx_mag(i_left) + _fy_mag(j_top) - _fy_mag(j_bot)))
+        ft = fg + fm
+        if t >= t_avg_start:
+            f_gas_log.append(fg)
+            f_mag_log.append(fm)
+            f_tot_log.append(ft)
+            jz_peak_log.append(float(np.max(np.abs(jz))))
+            bx_pp = np.pad(bx_c, 1, mode=pad_mode)
+            by_pp = np.pad(by_c, 1, mode=pad_mode)
+            divb_cur = (bx_pp[2:, 1:-1] - bx_pp[:-2, 1:-1]) / (2.0 * dx) + (by_pp[1:-1, 2:] - by_pp[1:-1, :-2]) / (2.0 * dy)
+            divb_peak_log.append(float(np.max(np.abs(divb_cur))))
+
+        if return_frames and len(frames) < n_out and t >= next_frame_t - 1e-9:
+            frames.append({
+                "jz": np.abs(jz).T.astype(np.float32),      # (ny, nx) for imshow
+                "bx": bx_c.T.astype(np.float32),
+                "by": by_c.T.astype(np.float32),
+                "rho": rho_c.T.astype(np.float32),
+                "f_tot": ft,
+                "f_gas": fg,
+                "f_mag": fm,
+                "t": t,
+            })
+            next_frame_t += dt_frame
+
+    if return_frames:
+        while len(frames) < n_out and frames:
+            frames.append(frames[-1])
+
+    stats = {
+        "env_name": env_name,
+        "mode": mode_key,
+        "beta": beta,
+        "di_over_L": di_over_L,
+        "valid_label": "МГД применима" if di_over_L < 0.2 else ("Пограничный режим" if di_over_L < 1.0 else "НЕ МГД (кинетика)"),
+        "eta": eta_val,
+        "f_tot": float(np.mean(f_tot_log)) if f_tot_log else 0.0,
+        "f_gas": float(np.mean(f_gas_log)) if f_gas_log else 0.0,
+        "f_mag": float(np.mean(f_mag_log)) if f_mag_log else 0.0,
+        "jz_peak": float(np.mean(jz_peak_log)) if jz_peak_log else 0.0,
+        "divb_peak": float(np.mean(divb_peak_log)) if divb_peak_log else 0.0,
+        "eta_num_est": float(0.5 * 1.0 * dx),
+    }
+    return frames, stats
+
+
+def compare_mhd_reconnection(
+    mode: str,
+    env_name: str,
+    eta: float,
+    amp_b: float,
+    amp_f: float,
+    s_res_cached: dict = None,
+    trajectory: list = None,
+    hull_geom: dict = None,
+    wavelength: float = DEFAULT_WAVELENGTH_HULL,
+    is_wind_tunnel: bool = False,
+    v_inflow: float = 0.25,
+) -> str:
+    """Runs paired ideal (eta=0) vs resistive (eta>0) 2D MHD comparison (reusing `s_res_cached` if given)."""
+    eta_val = max(0.005, float(eta))
+    _, s_ideal = run_mhd_2d_resistive(
+        mode, env_name, eta=0.0, amp_b=amp_b, amp_f=amp_f,
+        v_inflow=v_inflow, n_frames=1, return_frames=False,
+        trajectory=trajectory, hull_geom=hull_geom,
+        wavelength=wavelength, is_wind_tunnel=is_wind_tunnel,
+    )
+    if s_res_cached is not None:
+        s_res = s_res_cached
+    else:
+        _, s_res = run_mhd_2d_resistive(
+            mode, env_name, eta=eta_val, amp_b=amp_b, amp_f=amp_f,
+            v_inflow=v_inflow, n_frames=1, return_frames=False,
+            trajectory=trajectory, hull_geom=hull_geom,
+            wavelength=wavelength, is_wind_tunnel=is_wind_tunnel,
+        )
+    df = s_res["f_tot"] - s_ideal["f_tot"]
+    gain_pct = ((-s_res["f_tot"]) - (-s_ideal["f_tot"])) / max(abs(s_ideal["f_tot"]), 1e-6) * 100.0
+    note_num = ""
+    if s_res["eta"] <= 1.5 * s_res.get("eta_num_est", 0.03):
+        note_num = f"  \n*Примечание: численная вязкость схемы Русанова `η_num ≈ {s_res['eta_num_est']:.3f}` сопоставима с физической `η`.*"
+    return (
+        f"**2D сжимаемая резистивная МГД — {s_res['mode'].capitalize()} | {env_name}**  \n"
+        f"`β = {s_res['beta']:.2f}` | `d_i / L = {s_res['di_over_L']:.3g}` (**{s_res['valid_label']}**) | "
+        f"`max|∇·B| ≈ {s_res.get('divb_peak', 0.0):.3f}`  \n\n"
+        f"| Режим | `F_tot` | `F_gas` | `F_mag` (натяжение линий) | Вклад пересоединения `ΔF` |\n"
+        f"|---|---|---|---|---|\n"
+        f"| Идеальная МГД (`η = 0`) | `{s_ideal['f_tot']:+.4f}` | `{s_ideal['f_gas']:+.4f}` | `{s_ideal['f_mag']:+.4f}` | база |\n"
+        f"| Резистивная МГД (`η = {s_res['eta']:.3f}`) | `{s_res['f_tot']:+.4f}` | `{s_res['f_gas']:+.4f}` | `{s_res['f_mag']:+.4f}` | **`{df:+.4f}` ({gain_pct:+.1f}%)** |\n"
+        f"{note_num}"
+    )
 
 
 # ============================================================
@@ -2546,6 +3738,24 @@ def _clear_contour_set(cs):
         cs.remove()
     except Exception:
         pass
+
+
+def _clear_mag_artists(mag_artists: list):
+    """Removes magnetic field matplotlib artists (contours, streamplots, quivers) from previous frame."""
+    for art in mag_artists:
+        if art is None:
+            continue
+        if hasattr(art, "lines") or hasattr(art, "arrows"):
+            for sub_name in ("lines", "arrows"):
+                sub = getattr(art, sub_name, None)
+                if sub is not None:
+                    try:
+                        sub.remove()
+                    except Exception:
+                        pass
+            continue
+        _clear_contour_set(art)
+    mag_artists.clear()
 
 
 def generate_simulation_video(
@@ -2577,6 +3787,19 @@ def generate_simulation_video(
     charge_mod_depth: float = 1.0,
     pos_phase_shift: float = 0.40,
     nose_pos_suppress: float = 0.75,
+    mag_pump_mode: str = "Off",
+    b_strength: float = 1.0,
+    b_mod_depth: float = 0.8,
+    show_mag_field: bool = True,
+    deform_with_hull: bool = True,
+    mhd_env_name: str = DEFAULT_MHD_ENV,
+    mhd_eta: float = 0.025,
+    mhd_amp_b: float = 1.5,
+    mhd_amp_f: float = 0.8,
+    passive_resonator: bool = False,
+    res_omega_ratio: float = 0.5,
+    res_damping: float = 0.25,
+    res_mass_frac: float = 0.35,
 ):
     no_pitch = bool(disable_pitch_rotation)
     show_cutaway = bool(show_internal_cutaway)
@@ -2584,6 +3807,9 @@ def generate_simulation_video(
     show_microbio = bool(show_microbio_particles)
     show_stars_flag = bool(show_stars)
     show_dyn_field = bool(show_dynamic_field)
+    show_mag_flag = bool(show_mag_field)
+    mag_mode_key = _parse_mag_mode(mag_pump_mode)
+    eff_amplitude = float(amplitude) if bool(deform_with_hull) else 0.0
     show_med = bool(show_particles_and_trails)
     hull_geom = get_hull_geom(show_cutaway, hull_shape=hull_shape)
     ship_x_local = get_ship_x_local(hull_geom)
@@ -2597,7 +3823,7 @@ def generate_simulation_video(
         damping_val=damping_val,
         medium_temp=medium_temp,
         frequency=frequency,
-        amplitude=amplitude,
+        amplitude=eff_amplitude,
         frames=frames,
         n_pairs=n_pairs,
         seed=SEED,
@@ -2614,12 +3840,63 @@ def generate_simulation_video(
         charge_mod_depth=float(charge_mod_depth),
         pos_phase_shift=float(pos_phase_shift),
         nose_pos_suppress=float(nose_pos_suppress),
+        mag_mode=mag_pump_mode,
+        b_strength=float(b_strength),
+        b_mod_depth=float(b_mod_depth),
+        show_mag_field=show_mag_flag,
+        deform_with_hull=bool(deform_with_hull),
+        passive_resonator=bool(passive_resonator),
+        res_omega_ratio=float(res_omega_ratio),
+        res_damping=float(res_damping),
+        res_mass_frac=float(res_mass_frac),
     )
     n_rendered = len(trajectory)
 
     cfd_enabled = cfd_vis_mode != "Off"
     is_wind = isinstance(env_mode, str) and ("wind" in env_mode.lower() or "продувк" in env_mode.lower())
     flow_vx = float(wind_speed) if is_wind else 0.0
+
+    is_mhd_reconn = (cfd_vis_mode == "MHD Reconnection")
+    mhd_frames = []
+    mhd_summary_md = ""
+    if bool(passive_resonator) and trajectory:
+        amps = np.array([float(fr.get("res_amp", 0.0)) for fr in trajectory], dtype=float)
+        half_i = max(0, len(amps) // 2)
+        q_rms = float(np.sqrt(np.mean(amps[half_i:] ** 2))) if len(amps) > 0 else 0.0
+        q_peak = float(np.max(amps)) if len(amps) > 0 else 0.0
+        mhd_summary_md = (
+            f"**Пассивный 2-модовый резонатор** | `ω₀/ω_d = {float(res_omega_ratio):.2f}` | "
+            f"`ζ = {float(res_damping):.2f}` | `m_eff/m_hull = {float(res_mass_frac):.2f}` | "
+            f"`q_rms = {q_rms:.4f}` | `q_max = {q_peak:.4f}`\n\n"
+        )
+    if is_mhd_reconn:
+        mhd_frames, mhd_stats = run_mhd_2d_resistive(
+            mode=mode,
+            env_name=mhd_env_name,
+            eta=float(mhd_eta),
+            amp_b=float(mhd_amp_b),
+            amp_f=float(mhd_amp_f),
+            v_inflow=(flow_vx if is_wind else 0.0),
+            n_frames=n_rendered,
+            return_frames=True,
+            trajectory=trajectory,
+            hull_geom=hull_geom,
+            wavelength=float(wavelength),
+            is_wind_tunnel=is_wind,
+        )
+        mhd_summary_md += compare_mhd_reconnection(
+            mode=mode,
+            env_name=mhd_env_name,
+            eta=float(mhd_eta),
+            amp_b=float(mhd_amp_b),
+            amp_f=float(mhd_amp_f),
+            s_res_cached=mhd_stats,
+            trajectory=trajectory,
+            hull_geom=hull_geom,
+            wavelength=float(wavelength),
+            is_wind_tunnel=is_wind,
+            v_inflow=(flow_vx if is_wind else 0.0),
+        )
     any_hull_visible = show_cap or show_cutaway or show_microbio
 
     plt.style.use("dark_background")
@@ -2647,7 +3924,30 @@ def generate_simulation_video(
 
     # Background CFD / Ion Flow / Ion Cocoon / Ion Waves field
     cfd_im = None
-    if cfd_enabled and trajectory[0]["field"] is not None:
+    mhd_line_state = {"artists": []}
+    mhd_hud_text = ax.text(
+        0.015, 0.975, "", transform=ax.transAxes,
+        color="#e2e8f0", fontsize=11, fontweight="bold",
+        va="top", ha="left", zorder=20,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#020617", edgecolor="#38bdf8", alpha=0.78),
+        visible=is_mhd_reconn,
+    )
+    if is_mhd_reconn and mhd_frames:
+        jz0 = mhd_frames[0]["jz"] * max(0.05, float(cfd_glow_gain) * 1.4)
+        vmax0 = max(float(np.percentile(jz0, 99.0)), 0.1)
+        cfd_im = ax.imshow(
+            jz0,
+            extent=[0.0, BOX_X, 0.0, BOX_Y],
+            origin="lower",
+            cmap=MHD_RECONN_CMAP,
+            vmin=0.0,
+            vmax=vmax0,
+            alpha=0.92,
+            interpolation="bicubic",
+            aspect="auto",
+            zorder=1,
+        )
+    elif cfd_enabled and trajectory[0]["field"] is not None:
         if cfd_vis_mode == "Ion Flow":
             active_cmap = ION_FLOW_CMAP
             alpha_val = 0.92
@@ -2675,6 +3975,7 @@ def generate_simulation_video(
         )
 
     contour_state = {"fill_pos": None, "fill_neg": None, "line_pos": None, "line_neg": None}
+    mag_state = {"artists": []}
 
     # Metallic ship capsule (gradient layers)
     edge_rgb = np.array(mcolors.to_rgb("#ffffff"))
@@ -2747,9 +4048,36 @@ def generate_simulation_video(
         else:
             star_scatter.set_visible(False)
 
-        if cfd_im is not None and st["field"] is not None:
+        _clear_mag_artists(mhd_line_state["artists"])
+        dynamic_mhd_lines = []
+        if is_mhd_reconn and cfd_im is not None and frame_idx < len(mhd_frames):
+            mf = mhd_frames[frame_idx]
+            jz_cur = mf["jz"] * max(0.05, float(cfd_glow_gain) * 1.4)
+            vmax_cur = max(float(np.percentile(jz_cur, 99.0)), 0.1)
+            cfd_im.set_data(jz_cur)
+            cfd_im.set_clim(0.0, vmax_cur)
+            bx_m = np.nan_to_num(mf["bx"], nan=0.0)
+            by_m = np.nan_to_num(mf["by"], nan=0.0)
+            xm = (np.arange(bx_m.shape[1]) + 0.5) * (BOX_X / bx_m.shape[1])
+            ym = (np.arange(bx_m.shape[0]) + 0.5) * (BOX_Y / bx_m.shape[0])
+            sp_m = ax.streamplot(
+                xm, ym, bx_m, by_m,
+                color="#7dd3fc", density=0.95, linewidth=0.95, arrowsize=0.8, zorder=1.6,
+            )
+            sp_m.lines.set_alpha(0.55)
+            sp_m.arrows.set_alpha(0.55)
+            mhd_line_state["artists"].append(sp_m)
+            dynamic_mhd_lines.extend([sp_m.lines, sp_m.arrows])
+            mhd_hud_text.set_text(
+                f"MHD Reconnection | {mhd_env_name} | η={float(mhd_eta):.3f} | "
+                f"β={mhd_stats['beta']:.2f} | d_i/L={mhd_stats['di_over_L']:.3g}\n"
+                f"F_tot={mf['f_tot']:+.4f}  F_gas={mf['f_gas']:+.4f}  F_mag={mf['f_mag']:+.4f}"
+            )
+            mhd_hud_text.set_visible(True)
+        elif cfd_im is not None and st["field"] is not None:
             cfd_im.set_data(st["field"])
             cfd_im.set_clim(st["vmin"], st["vmax"])
+            mhd_hud_text.set_visible(False)
 
         # Dynamic electric potential isolines Phi(x, y)
         for key in ("fill_pos", "fill_neg", "line_pos", "line_neg"):
@@ -2812,10 +4140,70 @@ def generate_simulation_video(
                 for cs in (cf_pos, cf_neg, cl_pos, cl_neg):
                     dynamic_contour_artists.extend(getattr(cs, "collections", []))
 
+        # Magnetic field layer (zorder=2.5, between background field and ship hull)
+        _clear_mag_artists(mag_state["artists"])
+        dynamic_mag_artists = []
+        if show_mag_flag and mag_mode_key != "off" and st.get("B_mag") is not None:
+            b_mag = np.asarray(st["B_mag"], dtype=float)
+            b_vec = np.asarray(st["B_vec"], dtype=float)
+            if mag_mode_key == "magnetosonic":
+                valid_bz = b_mag[np.isfinite(b_mag)]
+                if len(valid_bz) > 0:
+                    bz_lim = max(float(np.percentile(np.abs(valid_bz), 98.5)), 0.05)
+                    bz_levels = np.linspace(-bz_lim, bz_lim, 11)
+                    cf_b = ax.contourf(
+                        _PHI_X,
+                        _PHI_Y,
+                        b_mag,
+                        levels=bz_levels,
+                        cmap="PuOr",
+                        alpha=0.38,
+                        extend="both",
+                        zorder=2.5,
+                    )
+                    cl_b = ax.contour(
+                        _PHI_X,
+                        _PHI_Y,
+                        b_mag,
+                        levels=np.linspace(-0.9 * bz_lim, 0.9 * bz_lim, 7),
+                        colors="#e9d5ff",
+                        linewidths=0.75,
+                        alpha=0.58,
+                        zorder=2.55,
+                    )
+                    mag_state["artists"].extend([cf_b, cl_b])
+                    for cs_b in (cf_b, cl_b):
+                        dynamic_mag_artists.extend(getattr(cs_b, "collections", []))
+            elif mag_mode_key == "alfvenic":
+                bx = np.nan_to_num(b_vec[..., 0], nan=0.0)
+                by = np.nan_to_num(b_vec[..., 1], nan=0.0)
+                speed_b = np.nan_to_num(b_mag, nan=0.0)
+                b_max = float(np.max(speed_b))
+                if b_max > 1e-6:
+                    norm_b = mcolors.Normalize(vmin=0.0, vmax=b_max)
+                    sp_b = ax.streamplot(
+                        _PHI_X,
+                        _PHI_Y,
+                        bx,
+                        by,
+                        color=speed_b,
+                        cmap="cool",
+                        norm=norm_b,
+                        density=1.15,
+                        linewidth=1.15,
+                        arrowsize=0.9,
+                        zorder=2.5,
+                    )
+                    sp_b.lines.set_alpha(0.75)
+                    sp_b.arrows.set_alpha(0.75)
+                    mag_state["artists"].append(sp_b)
+                    dynamic_mag_artists.extend([sp_b.lines, sp_b.arrows])
+
         # Metallic ship capsule
         if show_cap:
             y_center_l, upper_l, lower_l = evaluate_capsule_local_shell(
-                mode, phase_val, float(amplitude), sharpness=float(sharpness), wavelength=float(wavelength), geom=hull_geom
+                mode, phase_val, eff_amplitude, sharpness=float(sharpness),
+                wavelength=float(wavelength), geom=hull_geom, modal_q=st.get("modal_q"),
             )
             polys_w = build_metallic_capsule_layers_world(
                 ship_x_local,
@@ -2840,7 +4228,7 @@ def generate_simulation_video(
             visible=show_cutaway,
             mode=mode,
             phase=phase_val,
-            amplitude=float(amplitude),
+            amplitude=eff_amplitude,
             center=center,
             angle=angle,
             sharpness=float(sharpness),
@@ -2938,7 +4326,10 @@ def generate_simulation_video(
 
         artists = [
             star_scatter,
+            mhd_hud_text,
+            *dynamic_mhd_lines,
             *dynamic_contour_artists,
+            *dynamic_mag_artists,
             *capsule_patches,
             *cutaway_changed,
             microbio_hull_patch,
@@ -2965,7 +4356,7 @@ def generate_simulation_video(
     )
     ani.save(tmp_video.name, writer=writer, dpi=80)
     plt.close(fig)
-    return tmp_video.name
+    return tmp_video.name, mhd_summary_md
 
 
 # ============================================================
@@ -3082,6 +4473,45 @@ with gr.Blocks(title="Microbio 16:9") as demo:
         with gr.Row(elem_classes=["control-row"]):
             surface_density_slider = gr.Slider(0.0, 10.0, value=0.5, step=0.1, label="Shell node density")
             body_mass_slider = gr.Slider(0.0, 10.0, value=0.0, step=0.1, label="Ship internal mass")
+        with gr.Row(elem_classes=["control-row"]):
+            mag_pump_radio = gr.Radio(
+                choices=[
+                    "Off",
+                    "Magnetosonic (Traveling wave + nozzle)",
+                    "Alfvénic (Longitudinal field + nozzle)",
+                ],
+                value="Off",
+                label="Magnetic pumping (MHD)",
+            )
+            b_strength_slider = gr.Slider(
+                0.0, 5.0, value=1.0, step=0.1,
+                label="Magnetic field strength (B0)",
+            )
+            b_mod_depth_slider = gr.Slider(
+                0.0, 1.0, value=0.8, step=0.05,
+                label="Magnetic modulation depth",
+            )
+            deform_with_hull_chk = gr.Checkbox(
+                value=True,
+                label="Deform hull & magnetic field with wave",
+            )
+        with gr.Row(elem_classes=["control-row"]):
+            passive_resonator_chk = gr.Checkbox(
+                value=False,
+                label="Passive 2-mode elastic resonator (driven by particles)",
+            )
+            res_omega_ratio_slider = gr.Slider(
+                0.2, 3.0, value=0.5, step=0.1,
+                label="Resonator natural freq ratio (ω0 / ωd)",
+            )
+            res_damping_slider = gr.Slider(
+                0.05, 1.0, value=0.25, step=0.05,
+                label="Resonator damping (ζ)",
+            )
+            res_mass_frac_slider = gr.Slider(
+                0.1, 2.0, value=0.35, step=0.05,
+                label="Effective modal mass (m_eff / m_hull)",
+            )
 
     with gr.Group(elem_classes=["control-block"]):
         gr.Markdown("**Block 3 — Medium & CFD**")
@@ -3096,6 +4526,28 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             )
 
     with gr.Group(elem_classes=["control-block"]):
+        gr.Markdown("**Block 3b — 2D Compressible Resistive MHD (Reconnection)**")
+        with gr.Row(elem_classes=["control-row"]):
+            mhd_env_dropdown = gr.Dropdown(
+                choices=list(MHD_ENV_PRESETS.keys()),
+                value=DEFAULT_MHD_ENV,
+                label="MHD environment preset (density / B0 / d_i)",
+            )
+            mhd_eta_slider = gr.Slider(
+                0.0, 0.08, value=0.025, step=0.005,
+                label="Magnetic resistivity (η: 0 = ideal, >0 = reconnection)",
+            )
+        with gr.Row(elem_classes=["control-row"]):
+            mhd_amp_b_slider = gr.Slider(
+                0.2, 2.5, value=1.5, step=0.1,
+                label="MHD coil field amplitude (amp_b)",
+            )
+            mhd_amp_f_slider = gr.Slider(
+                0.2, 2.0, value=0.8, step=0.1,
+                label="MHD wave forcing amplitude (amp_f)",
+            )
+
+    with gr.Group(elem_classes=["control-block"]):
         gr.Markdown("**Block 4 — Visualization & Fields**")
         with gr.Row(elem_classes=["control-row"]):
             show_capsule_chk = gr.Checkbox(value=True, label="Metallic ship capsule")
@@ -3103,11 +4555,12 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             show_microbio_chk = gr.Checkbox(value=False, label="Microbio physical particles")
         with gr.Row(elem_classes=["control-row"]):
             show_dyn_field_chk = gr.Checkbox(value=True, label="Dynamic field")
+            show_mag_field_chk = gr.Checkbox(value=True, label="Magnetic field (B-lines / Bz)")
             show_particles_trails_chk = gr.Checkbox(value=True, label="Particles and trails")
             show_stars_chk = gr.Checkbox(value=True, label="Background stars")
         with gr.Row(elem_classes=["control-row"]):
             cfd_vis_radio = gr.Radio(
-                choices=["Ion Flow", "Ion Cocoon", "Ion Waves", "Vortices", "Pressure", "Off"],
+                choices=["Ion Flow", "Ion Cocoon", "Ion Waves", "Vortices", "Pressure", "MHD Reconnection", "Off"],
                 value="Ion Flow",
                 label="Background field",
             )
@@ -3119,8 +4572,11 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             frames_slider = gr.Slider(40, 1000, value=120, step=10, label="Number of frames")
             n_pairs_slider = gr.Slider(10, 300, value=40, step=10, label="Number of particles (pairs)")
 
-    run_btn = gr.Button("Generate Video", variant="primary")
+    with gr.Row(elem_classes=["control-row"]):
+        run_btn = gr.Button("Generate Video", variant="primary")
+        mhd_cmp_btn = gr.Button("Compare Ideal (η=0) vs Resistive MHD", variant="secondary")
     video_out = gr.Video(label="16:9 Visualization (.mp4)", autoplay=True)
+    mhd_summary_out = gr.Markdown(value="", label="2D Resistive MHD Telemetry")
 
     run_btn.click(
         generate_simulation_video,
@@ -3153,8 +4609,33 @@ with gr.Blocks(title="Microbio 16:9") as demo:
             charge_mod_depth_slider,
             pos_phase_shift_slider,
             nose_pos_suppress_slider,
+            mag_pump_radio,
+            b_strength_slider,
+            b_mod_depth_slider,
+            show_mag_field_chk,
+            deform_with_hull_chk,
+            mhd_env_dropdown,
+            mhd_eta_slider,
+            mhd_amp_b_slider,
+            mhd_amp_f_slider,
+            passive_resonator_chk,
+            res_omega_ratio_slider,
+            res_damping_slider,
+            res_mass_frac_slider,
         ],
-        outputs=[video_out],
+        outputs=[video_out, mhd_summary_out],
+    )
+
+    mhd_cmp_btn.click(
+        compare_mhd_reconnection,
+        inputs=[
+            mode_radio,
+            mhd_env_dropdown,
+            mhd_eta_slider,
+            mhd_amp_b_slider,
+            mhd_amp_f_slider,
+        ],
+        outputs=[mhd_summary_out],
     )
 
 if __name__ == "__main__":
